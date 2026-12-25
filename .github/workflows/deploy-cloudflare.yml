@@ -1,6 +1,7 @@
 name: Deploy Docat to Cloudflare
 
 on:
+  # 手动触发
   workflow_dispatch:
     inputs:
       environment:
