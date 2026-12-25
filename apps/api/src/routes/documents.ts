@@ -628,7 +628,7 @@ documentRoutes.get('/:id/backlinks', async (c) => {
   });
 });
 
-// 8. Document Revisions (List / Create manual snapshot / Read content / Restore)
+// 8. Document Revisions (List / Create manual snapshot / Read content / Restore / Delete)
 documentRoutes.get('/:id/revisions', async (c) => {
   const { workspaceId } = getAuth(c);
   const docId = c.req.param('id');
@@ -724,6 +724,37 @@ documentRoutes.get('/:id/revisions/:revId', async (c) => {
     createdAt: rev.createdAt,
     contentMd,
   });
+});
+
+documentRoutes.delete('/:id/revisions/:revId', async (c) => {
+  const { workspaceId } = getAuth(c);
+  const docId = c.req.param('id');
+  const revId = c.req.param('revId');
+  const db = createDb(c.env.DB);
+
+  const doc = await db.query.documents.findFirst({
+    where: and(eq(documents.id, docId), eq(documents.workspaceId, workspaceId)),
+  });
+  if (!doc) {
+    throw new AppError(404, ErrorCodes.NOT_FOUND, '文档不存在');
+  }
+
+  const rev = await db.query.documentRevisions.findFirst({
+    where: and(eq(documentRevisions.id, revId), eq(documentRevisions.documentId, docId)),
+  });
+  if (!rev) {
+    throw new AppError(404, ErrorCodes.NOT_FOUND, '历史版本不存在');
+  }
+
+  // Delete the R2 snapshot object first so a transient storage failure leaves D1 retryable
+  if (rev.contentR2Key) {
+    await c.env.BUCKET.delete(rev.contentR2Key);
+  }
+  await db
+    .delete(documentRevisions)
+    .where(and(eq(documentRevisions.id, revId), eq(documentRevisions.documentId, docId)));
+
+  return ok(c, { deleted: true, id: revId });
 });
 
 documentRoutes.post('/:id/revisions/:revId/restore', async (c) => {

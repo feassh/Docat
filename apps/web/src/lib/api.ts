@@ -149,6 +149,10 @@ export const api = {
     request<DocumentDetail>(`/api/v1/documents/${id}/revisions/${revId}/restore`, {
       method: 'POST',
     }),
+  deleteRevision: (id: string, revId: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/documents/${id}/revisions/${revId}`, {
+      method: 'DELETE',
+    }),
   exportWorkspaceZipUrl: () => `${API_BASE}/api/v1/documents/export/zip`,
   getTrash: () =>
     request<{

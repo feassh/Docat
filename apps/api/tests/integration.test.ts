@@ -563,6 +563,27 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     const restored = ((await restoreRes.json()) as any).data;
     expect(restored.contentMd).toContain('欢迎阅读本手册');
 
+    // Verify revision deletion cleans up both D1 metadata and R2 snapshot object
+    const revR2Key = `revisions/${rootDoc.workspaceId}/${rootDoc.id}/${rev1.id}.md`;
+    expect(await env.BUCKET.get(revR2Key)).not.toBeNull();
+
+    const delRevRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/revisions/${rev1.id}`,
+      { method: 'DELETE', headers: authHeaders },
+      env,
+    );
+    expect(delRevRes.status).toBe(200);
+    const delRevJson = (await delRevRes.json()) as any;
+    expect(delRevJson.data).toEqual({ deleted: true, id: rev1.id });
+    expect(await env.BUCKET.get(revR2Key)).toBeNull();
+
+    const deletedRevFetch = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/revisions/${rev1.id}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(deletedRevFetch.status).toBe(404);
+
     // 3. Full Workspace Markdown + R2 Assets ZIP Export
     const zipRes = await apiApp.request(
       'http://localhost/api/v1/documents/export/zip',

@@ -159,13 +159,28 @@
 .docat-editor .ProseMirror td {
   border: 1px solid rgba(156, 163, 175, 0.35);
   padding: 0.45rem 0.7rem;
+  min-width: 96px;
   text-align: left;
   vertical-align: top;
+  position: relative;
+}
+
+.docat-editor .ProseMirror th p,
+.docat-editor .ProseMirror td p {
+  margin: 0;
 }
 
 .docat-editor .ProseMirror th {
   background: rgba(156, 163, 175, 0.12);
   font-weight: 600;
+}
+
+.docat-editor .ProseMirror .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(99, 102, 241, 0.14);
+  pointer-events: none;
 }
 
 .docat-editor .ProseMirror a {

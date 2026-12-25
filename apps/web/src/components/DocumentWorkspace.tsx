@@ -25,11 +25,10 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError } from '../lib/api';
+import { EmojiPicker } from './EmojiPicker';
 import { MarkdownEditor } from './MarkdownEditor';
 import { PublishModal } from './PublishModal';
 import { RevisionHistoryDrawer } from './RevisionHistoryDrawer';
-
-const ICON_PRESETS = ['📄', '📝', '🐱', '🚀', '💡', '📚', '📅', '🛠️', '🎯', '🔖', '⚡', '🌿'];
 
 interface DocumentWorkspaceProps {
   docId: string;
@@ -484,32 +483,27 @@ export function DocumentWorkspace({
 
           {/* Icon + Title + Tags */}
           <div className="relative mb-6">
-            <button
-              type="button"
-              onClick={() => setIconPickerOpen((o) => !o)}
-              className="text-4xl hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl p-1.5 -ml-1.5 transition cursor-pointer"
-              title="更换图标"
-            >
-              {icon}
-            </button>
-            {iconPickerOpen && (
-              <div className="mt-2 inline-flex flex-wrap gap-1 p-2 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-lg">
-                {ICON_PRESETS.map((em) => (
-                  <button
-                    key={em}
-                    type="button"
-                    onClick={() => {
-                      setIcon(em);
-                      setIconPickerOpen(false);
-                      scheduleSave({ title, icon: em, contentMd, tags });
-                    }}
-                    className="w-8 h-8 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 text-lg cursor-pointer"
-                  >
-                    {em}
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="relative inline-block">
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => setIconPickerOpen((o) => !o)}
+                className="text-4xl hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl p-1.5 -ml-1.5 transition cursor-pointer"
+                title="更换页面图标"
+              >
+                {icon}
+              </button>
+              {iconPickerOpen && (
+                <EmojiPicker
+                  currentIcon={icon}
+                  onSelect={(em) => {
+                    setIcon(em);
+                    scheduleSave({ title, icon: em, contentMd, tags });
+                  }}
+                  onClose={() => setIconPickerOpen(false)}
+                />
+              )}
+            </div>
 
             <input
               type="text"
