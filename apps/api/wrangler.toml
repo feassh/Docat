@@ -1,0 +1,109 @@
+name = "docat-api"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "dev"
+APP_BASE_URL = "http://localhost:5173"
+PUBLIC_BASE_URL = "http://localhost:8788"
+CORS_ORIGIN = "http://localhost:5173"
+
+# Cron Trigger: 每分钟扫描到期日程提醒
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "docat-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "../../packages/db/migrations"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "docat-assets"
+
+[[kv_namespaces]]
+binding = "PUBLIC_KV"
+id = "00000000000000000000000000000000"
+
+[[queues.producers]]
+binding = "NOTIFY_QUEUE"
+queue = "docat-notify-queue"
+
+[[queues.consumers]]
+queue = "docat-notify-queue"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "docat-notify-dlq"
+
+# ==================== Dev 环境 ====================
+[env.dev]
+name = "docat-api-dev"
+
+[env.dev.vars]
+ENVIRONMENT = "dev"
+APP_BASE_URL = "https://dev.docat.app"
+PUBLIC_BASE_URL = "https://dev-p.docat.app"
+CORS_ORIGIN = "https://dev.docat.app"
+
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "docat-db-dev"
+database_id = "REPLACE_WITH_DEV_D1_ID"
+migrations_dir = "../../packages/db/migrations"
+
+[[env.dev.r2_buckets]]
+binding = "BUCKET"
+bucket_name = "docat-assets-dev"
+
+[[env.dev.kv_namespaces]]
+binding = "PUBLIC_KV"
+id = "REPLACE_WITH_DEV_KV_ID"
+
+[[env.dev.queues.producers]]
+binding = "NOTIFY_QUEUE"
+queue = "docat-notify-queue-dev"
+
+[[env.dev.queues.consumers]]
+queue = "docat-notify-queue-dev"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "docat-notify-dlq-dev"
+
+# ==================== Prod 环境 ====================
+[env.prod]
+name = "docat-api-prod"
+
+[env.prod.vars]
+ENVIRONMENT = "prod"
+APP_BASE_URL = "https://docat.app"
+PUBLIC_BASE_URL = "https://docat.app"
+CORS_ORIGIN = "https://docat.app"
+
+[[env.prod.d1_databases]]
+binding = "DB"
+database_name = "docat-db-prod"
+database_id = "REPLACE_WITH_PROD_D1_ID"
+migrations_dir = "../../packages/db/migrations"
+
+[[env.prod.r2_buckets]]
+binding = "BUCKET"
+bucket_name = "docat-assets-prod"
+
+[[env.prod.kv_namespaces]]
+binding = "PUBLIC_KV"
+id = "REPLACE_WITH_PROD_KV_ID"
+
+[[env.prod.queues.producers]]
+binding = "NOTIFY_QUEUE"
+queue = "docat-notify-queue-prod"
+
+[[env.prod.queues.consumers]]
+queue = "docat-notify-queue-prod"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "docat-notify-dlq-prod"

@@ -1,0 +1,2 @@
+# 需与 apps/api/.dev.vars 中的 JWT_SECRET 保持一致（用于校验加密公开页解锁 Cookie）
+JWT_SECRET="dev-jwt-secret-please-change-in-production-32bytes"

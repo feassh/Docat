@@ -1,0 +1,12 @@
+name = "docat-web"
+compatibility_date = "2025-03-01"
+pages_build_output_dir = "dist"
+
+# 内部 Service Bindings（由部署脚本按环境自动注入对应 Worker 名称）
+[[services]]
+binding = "API_WORKER"
+service = "docat-api"
+
+[[services]]
+binding = "PUBLIC_WORKER"
+service = "docat-public-site"

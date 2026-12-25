@@ -1,0 +1,258 @@
+import type { ChannelSummary, DocumentTreeNode, TagSummary, UserProfile } from '@docat/shared';
+import { FilePlus2, Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { AdminInvitesView } from './components/AdminInvitesView';
+import { AuthScreen } from './components/AuthScreen';
+import { ChannelsView } from './components/ChannelsView';
+import { DocumentWorkspace } from './components/DocumentWorkspace';
+import { RemindersView } from './components/RemindersView';
+import { SearchModal } from './components/SearchModal';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar, type ActiveTab } from './components/Sidebar';
+import { TrashView } from './components/TrashView';
+import { api } from './lib/api';
+
+export function App() {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [tree, setTree] = useState<DocumentTreeNode[]>([]);
+  const [tags, setTags] = useState<TagSummary[]>([]);
+  const [channels, setChannels] = useState<ChannelSummary[]>([]);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('doc');
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchInitialTag, setSearchInitialTag] = useState('');
+  const [darkMode, setDarkMode] = useState(() => {
+    const saved = localStorage.getItem('docat_theme');
+    return saved === 'dark';
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('docat_theme', darkMode ? 'dark' : 'light');
+  }, [darkMode]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (user) {
+          setSearchInitialTag('');
+          setSearchOpen((o) => !o);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [user]);
+
+  const loadWorkspaceData = useCallback(
+    async (keepActive = true) => {
+      const [treeRes, chRes, tagRes] = await Promise.all([
+        api.getTree(),
+        api.getChannels(),
+        api.getTags(),
+      ]);
+      setTree(treeRes.items);
+      setChannels(chRes.items);
+      setTags(tagRes.items);
+      if (!keepActive || !activeDocId) {
+        const firstId = treeRes.items[0]?.id ?? null;
+        setActiveDocId((curr) => curr ?? firstId);
+      }
+    },
+    [activeDocId],
+  );
+
+  useEffect(() => {
+    api
+      .me()
+      .then(async (profile) => {
+        setUser(profile);
+        const [treeRes, chRes, tagRes] = await Promise.all([
+          api.getTree(),
+          api.getChannels(),
+          api.getTags(),
+        ]);
+        setTree(treeRes.items);
+        setChannels(chRes.items);
+        setTags(tagRes.items);
+
+        const m = /^\/docs\/([0-9a-f-]{36})/i.exec(window.location.pathname);
+        if (m && m[1] && treeRes.items.some((d) => d.id === m[1])) {
+          setActiveDocId(m[1]);
+        } else {
+          setActiveDocId(treeRes.items[0]?.id ?? null);
+        }
+
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('tab') === 'settings') {
+          setActiveTab('settings');
+        }
+      })
+      .catch(() => {
+        setUser(null);
+      })
+      .finally(() => setBooting(false));
+  }, []);
+
+  async function handleAuthenticated(profile: UserProfile) {
+    setUser(profile);
+    const [treeRes, chRes, tagRes] = await Promise.all([
+      api.getTree(),
+      api.getChannels(),
+      api.getTags(),
+    ]);
+    setTree(treeRes.items);
+    setChannels(chRes.items);
+    setTags(tagRes.items);
+    setActiveDocId(treeRes.items[0]?.id ?? null);
+    setActiveTab('doc');
+  }
+
+  async function handleCreateDoc(parentId: string | null) {
+    const created = await api.createDocument({ parentId, title: '未命名文档' });
+    await loadWorkspaceData(true);
+    setActiveDocId(created.id);
+    setActiveTab('doc');
+  }
+
+  async function handleMoveDoc(
+    docId: string,
+    target: { parentId: string | null; prevSiblingId?: string | null; nextSiblingId?: string | null },
+  ) {
+    await api.moveDocument(docId, target);
+    await loadWorkspaceData(true);
+  }
+
+  async function handleLogout() {
+    await api.logout();
+    setUser(null);
+    setTree([]);
+    setTags([]);
+    setChannels([]);
+    setActiveDocId(null);
+  }
+
+  if (booting) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-neutral-400 gap-2">
+        <Loader2 className="w-5 h-5 animate-spin" />
+        <span className="text-sm">正在连接 Docat...</span>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen onAuthenticated={(u) => void handleAuthenticated(u)} />;
+  }
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-white dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
+      <Sidebar
+        user={user}
+        tree={tree}
+        tags={tags}
+        activeTab={activeTab}
+        activeDocId={activeDocId}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onSelectTab={setActiveTab}
+        onSelectDoc={(id) => {
+          setActiveDocId(id);
+          setActiveTab('doc');
+        }}
+        onSelectTag={(tag) => {
+          setSearchInitialTag(tag);
+          setSearchOpen(true);
+        }}
+        onCreateDoc={(pid) => void handleCreateDoc(pid)}
+        onMoveDoc={(id, t) => void handleMoveDoc(id, t)}
+        onOpenSearch={() => {
+          setSearchInitialTag('');
+          setSearchOpen(true);
+        }}
+        onLogout={() => void handleLogout()}
+      />
+
+      {activeTab === 'doc' &&
+        (activeDocId ? (
+          <DocumentWorkspace
+            docId={activeDocId}
+            userTimezone={user.timezone}
+            channels={channels}
+            onOpenDoc={(id) => {
+              setActiveDocId(id);
+              setActiveTab('doc');
+            }}
+            onTreeMutated={() => void loadWorkspaceData(true)}
+            onDocDeleted={async (deletedId) => {
+              const [res, tagRes] = await Promise.all([api.getTree(), api.getTags()]);
+              setTree(res.items);
+              setTags(tagRes.items);
+              if (activeDocId === deletedId) {
+                setActiveDocId(res.items[0]?.id ?? null);
+              }
+            }}
+          />
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center text-neutral-400 gap-3">
+            <div className="text-4xl">🐱</div>
+            <p className="text-sm">选择左侧文档，或新建一篇 Markdown 笔记</p>
+            <button
+              type="button"
+              onClick={() => void handleCreateDoc(null)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-sm font-medium cursor-pointer"
+            >
+              <FilePlus2 className="w-4 h-4" />
+              新建第一篇文档
+            </button>
+          </div>
+        ))}
+
+      {activeTab === 'reminders' && (
+        <RemindersView
+          user={user}
+          docs={tree}
+          channels={channels}
+          onOpenDoc={(id) => {
+            setActiveDocId(id);
+            setActiveTab('doc');
+          }}
+        />
+      )}
+
+      {activeTab === 'channels' && (
+        <ChannelsView channels={channels} onChanged={() => void loadWorkspaceData(true)} />
+      )}
+
+      {activeTab === 'settings' && (
+        <SettingsView user={user} onUpdated={(u) => setUser(u)} />
+      )}
+
+      {activeTab === 'admin' && user.role === 'admin' && <AdminInvitesView />}
+
+      {activeTab === 'trash' && (
+        <TrashView
+          onRestored={async (docId) => {
+            await loadWorkspaceData(true);
+            setActiveDocId(docId);
+            setActiveTab('doc');
+          }}
+        />
+      )}
+
+      {searchOpen && (
+        <SearchModal
+          initialTag={searchInitialTag}
+          tags={tags}
+          onClose={() => setSearchOpen(false)}
+          onSelectDoc={(id) => {
+            setActiveDocId(id);
+            setActiveTab('doc');
+          }}
+        />
+      )}
+    </div>
+  );
+}

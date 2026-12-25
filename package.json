@@ -1,0 +1,28 @@
+{
+  "name": "docat",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "corepack pnpm -r --parallel run dev",
+    "dev:api": "corepack pnpm --filter @docat/api dev",
+    "dev:public": "corepack pnpm --filter @docat/public-site dev",
+    "dev:web": "corepack pnpm --filter @docat/web dev",
+    "build": "corepack pnpm -r --if-present run build",
+    "typecheck": "corepack pnpm -r --if-present run typecheck",
+    "test": "corepack pnpm -r --if-present run test && corepack pnpm test:deploy",
+    "test:deploy": "vitest run scripts/tests/cf-deploy.test.mjs",
+    "deploy:cloudflare": "node scripts/cf-deploy.mjs",
+    "db:migrate:local": "corepack pnpm --filter @docat/api db:migrate:local",
+    "db:migrate:remote": "corepack pnpm --filter @docat/api db:migrate:remote",
+    "db:generate": "corepack pnpm --filter @docat/db generate"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "@types/node": "^22.15.0",
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.0.0"
+  }
+}

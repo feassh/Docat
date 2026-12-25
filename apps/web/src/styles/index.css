@@ -1,0 +1,157 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Notion-inspired TipTap editor styling */
+.docat-editor .ProseMirror {
+  outline: none;
+  min-height: 460px;
+  line-height: 1.75;
+  font-size: 15.5px;
+}
+
+.docat-editor .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #9ca3af;
+  pointer-events: none;
+  height: 0;
+}
+
+.docat-editor .ProseMirror h1 {
+  font-size: 1.85rem;
+  font-weight: 700;
+  margin-top: 1.4em;
+  margin-bottom: 0.45em;
+  line-height: 1.3;
+}
+
+.docat-editor .ProseMirror h2 {
+  font-size: 1.4rem;
+  font-weight: 650;
+  margin-top: 1.3em;
+  margin-bottom: 0.4em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid rgba(156, 163, 175, 0.25);
+}
+
+.docat-editor .ProseMirror h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  margin-top: 1.1em;
+  margin-bottom: 0.35em;
+}
+
+.docat-editor .ProseMirror p {
+  margin: 0.55em 0;
+}
+
+.docat-editor .ProseMirror ul {
+  list-style: disc;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.docat-editor .ProseMirror ol {
+  list-style: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.docat-editor .ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0.25rem;
+}
+
+.docat-editor .ProseMirror ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin: 0.3rem 0;
+}
+
+.docat-editor .ProseMirror ul[data-type="taskList"] li > label {
+  margin-top: 0.22rem;
+  user-select: none;
+}
+
+.docat-editor .ProseMirror ul[data-type="taskList"] li > div {
+  flex: 1;
+}
+
+.docat-editor .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.docat-editor .ProseMirror blockquote {
+  border-left: 3px solid #6366f1;
+  padding: 0.4rem 1rem;
+  margin: 0.85em 0;
+  background: rgba(99, 102, 241, 0.06);
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.docat-editor .ProseMirror code {
+  background: rgba(156, 163, 175, 0.18);
+  padding: 0.12rem 0.38rem;
+  border-radius: 0.3rem;
+  font-size: 0.88em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.docat-editor .ProseMirror pre {
+  background: #18181b;
+  color: #f4f4f5;
+  padding: 0.95rem 1.1rem;
+  border-radius: 0.65rem;
+  overflow-x: auto;
+  margin: 0.9em 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.docat-editor .ProseMirror pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+
+.docat-editor .ProseMirror hr {
+  border: none;
+  border-top: 1px solid rgba(156, 163, 175, 0.35);
+  margin: 1.5rem 0;
+}
+
+.docat-editor .ProseMirror img {
+  max-width: 100%;
+  border-radius: 0.65rem;
+  border: 1px solid rgba(156, 163, 175, 0.25);
+  margin: 0.85rem 0;
+}
+
+.docat-editor .ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0;
+  font-size: 0.92rem;
+}
+
+.docat-editor .ProseMirror th,
+.docat-editor .ProseMirror td {
+  border: 1px solid rgba(156, 163, 175, 0.35);
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.docat-editor .ProseMirror th {
+  background: rgba(156, 163, 175, 0.12);
+  font-weight: 600;
+}
+
+.docat-editor .ProseMirror a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

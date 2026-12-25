@@ -1,0 +1,28 @@
+{
+  "name": "@docat/public-site",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8788 --persist-to ../../.wrangler/state",
+    "build": "wrangler deploy --dry-run --env=\"\" --outdir dist",
+    "deploy:dev": "wrangler deploy --env dev",
+    "deploy:prod": "wrangler deploy --env prod",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@docat/db": "workspace:*",
+    "@docat/markdown": "workspace:*",
+    "@docat/shared": "workspace:*",
+    "drizzle-orm": "^0.41.0",
+    "hono": "^4.7.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.0.0"
+  }
+}

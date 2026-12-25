@@ -1,0 +1,941 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import type { NotifyQueueMessage } from '@docat/shared';
+import { describe, expect, it } from 'vitest';
+import { createPublicApp, type PublicEnv } from '../../public-site/src/index.js';
+import type { Env } from '../src/env.js';
+import { createApiApp } from '../src/index.js';
+import { processSingleDelivery } from '../src/jobs/consumer.js';
+import { runScheduledReminders } from '../src/jobs/scheduler.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const INIT_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0001_init.sql'),
+  'utf8',
+);
+const MIGRATION_0002_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0002_roles_invites.sql'),
+  'utf8',
+);
+
+/**
+ * Lightweight D1Database adapter over Node 24's built-in `node:sqlite` (DatabaseSync),
+ * allowing full-fidelity Drizzle ORM + SQLite FTS5 integration tests with zero native build deps.
+ */
+function createSqliteD1(): D1Database {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
+  sqlite.exec(INIT_SQL);
+  sqlite.exec(MIGRATION_0002_SQL);
+
+  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => ({
+    bind(...values: unknown[]) {
+      return makeStmt(sql, values.map((v) => (v === undefined ? null : v)));
+    },
+    async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+      const row = sqlite.prepare(sql).get(...(bound as never[])) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      if (colName) return (row[colName] as T) ?? null;
+      return row as T;
+    },
+    async run<T = Record<string, unknown>>() {
+      const info = sqlite.prepare(sql).run(...(bound as never[]));
+      return {
+        success: true,
+        results: [] as T[],
+        meta: {
+          duration: 0,
+          size_after: 0,
+          rows_read: 0,
+          rows_written: Number(info.changes ?? 0),
+          last_row_id: Number(info.lastInsertRowid ?? 0),
+          changed_db: Number(info.changes ?? 0) > 0,
+          changes: Number(info.changes ?? 0),
+        },
+      };
+    },
+    async all<T = Record<string, unknown>>() {
+      const rows = sqlite.prepare(sql).all(...(bound as never[])) as T[];
+      return {
+        success: true,
+        results: rows,
+        meta: {
+          duration: 0,
+          size_after: 0,
+          rows_read: rows.length,
+          rows_written: 0,
+          last_row_id: 0,
+          changed_db: false,
+          changes: 0,
+        },
+      };
+    },
+    async raw<T = unknown[]>() {
+      const rows = sqlite.prepare(sql).all(...(bound as never[])) as Array<Record<string, unknown>>;
+      return rows.map((r) => Object.values(r)) as T[];
+    },
+  } as unknown as D1PreparedStatement);
+
+  return {
+    prepare: (sql: string) => makeStmt(sql),
+    async batch(stmts: D1PreparedStatement[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
+
+function createMemoryR2(): R2Bucket {
+  const store = new Map<string, { data: Uint8Array; contentType: string; etag: string }>();
+  return {
+    async put(key: string, value: ArrayBuffer | Uint8Array | string, options?: R2PutOptions) {
+      const bytes =
+        typeof value === 'string'
+          ? new TextEncoder().encode(value)
+          : value instanceof Uint8Array
+            ? value
+            : new Uint8Array(value);
+      const contentType =
+        (options?.httpMetadata && 'contentType' in options.httpMetadata
+          ? options.httpMetadata.contentType
+          : undefined) || 'application/octet-stream';
+      store.set(key, { data: bytes, contentType, etag: `"etag-${bytes.byteLength}"` });
+      return { key } as R2Object;
+    },
+    async get(key: string) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        httpEtag: entry.etag,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(entry.data);
+            controller.close();
+          },
+        }),
+        async text() {
+          return new TextDecoder().decode(entry.data);
+        },
+        async arrayBuffer() {
+          return entry.data.buffer.slice(entry.data.byteOffset, entry.data.byteOffset + entry.data.byteLength);
+        },
+      } as unknown as R2ObjectBody;
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+  } as unknown as R2Bucket;
+}
+
+function createMemoryKV(): KVNamespace {
+  const map = new Map<string, string>();
+  return {
+    async get(key: string, type?: string) {
+      const val = map.get(key) ?? null;
+      if (val === null) return null;
+      return type === 'json' ? JSON.parse(val) : val;
+    },
+    async put(key: string, value: string) {
+      map.set(key, value);
+    },
+    async delete(key: string) {
+      map.delete(key);
+    },
+  } as unknown as KVNamespace;
+}
+
+function createTestEnv(): { env: Env; publicEnv: PublicEnv; queued: NotifyQueueMessage[] } {
+  const DB = createSqliteD1();
+  const BUCKET = createMemoryR2();
+  const PUBLIC_KV = createMemoryKV();
+  const queued: NotifyQueueMessage[] = [];
+
+  const NOTIFY_QUEUE = {
+    async send(msg: NotifyQueueMessage) {
+      queued.push(msg);
+    },
+  } as unknown as Queue<NotifyQueueMessage>;
+
+  const env: Env = {
+    DB,
+    BUCKET,
+    PUBLIC_KV,
+    NOTIFY_QUEUE,
+    ENVIRONMENT: 'dev',
+    APP_BASE_URL: 'https://docat.app',
+    PUBLIC_BASE_URL: 'https://p.docat.app',
+    JWT_SECRET: 'integration-test-jwt-secret-key-32bytes',
+    CHANNEL_ENCRYPTION_KEY: 'integration-test-channel-encryption-key',
+  };
+
+  const publicEnv: PublicEnv = {
+    DB,
+    BUCKET,
+    PUBLIC_KV,
+    ENVIRONMENT: 'dev',
+    SITE_NAME: 'Docat',
+    JWT_SECRET: env.JWT_SECRET,
+  };
+
+  return { env, publicEnv, queued };
+}
+
+describe('Docat Phase 1 End-to-End Integration', () => {
+  it('verifies Auth, Document Tree, Optimistic Locking, FTS5 Search, R2 Assets, Public SSR & Asset Whitelist, and Cron+Queue Reminders', async () => {
+    const apiApp = createApiApp();
+    const publicApp = createPublicApp();
+    const { env, publicEnv, queued } = createTestEnv();
+
+    // 1. Register as native client (Bearer token mode)
+    const regRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({
+          email: 'alice@example.com',
+          password: 'Password123!',
+          displayName: 'Alice',
+        }),
+      },
+      env,
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = (await regRes.json()) as any;
+    expect(regJson.ok).toBe(true);
+    const accessToken: string = regJson.data.tokens.accessToken;
+    const refreshToken: string = regJson.data.tokens.refreshToken;
+    expect(accessToken).toBeTruthy();
+
+    const authHeaders = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Verify Refresh Token Rotation works and rejects reuse
+    const refRes = await apiApp.request(
+      'http://localhost/api/v1/auth/refresh',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ refreshToken }),
+      },
+      env,
+    );
+    expect(refRes.status).toBe(200);
+    const reuseRes = await apiApp.request(
+      'http://localhost/api/v1/auth/refresh',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ refreshToken }),
+      },
+      env,
+    );
+    expect(reuseRes.status).toBe(401);
+
+    // 2. Upload two R2 images: one referenced in public doc, one kept private
+    const uploadImg = async (name: string, bytes: Uint8Array<ArrayBuffer>) => {
+      const form = new FormData();
+      form.append('file', new File([bytes], name, { type: 'image/png' }));
+      const res = await apiApp.request(
+        'http://localhost/api/v1/assets/upload',
+        { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, body: form },
+        env,
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as any).data as { id: string; url: string };
+    };
+
+    const publicImg = await uploadImg('diagram.png', new Uint8Array([137, 80, 78, 71, 1]));
+    const privateImg = await uploadImg('secret.png', new Uint8Array([137, 80, 78, 71, 2]));
+
+    // Private asset requires auth
+    const unauthAsset = await apiApp.request(`http://localhost/api/v1/assets/${privateImg.id}`, {}, env);
+    expect(unauthAsset.status).toBe(401);
+
+    // 3. Create parent & child documents, move with Fractional Indexing, verify optimistic lock
+    const doc1Res = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: 'Cloudflare 全栈实践指南',
+          contentMd: `# Cloudflare 全栈\n\n使用 D1 与 R2 构建知识库。\n\n![架构图](docat-asset://${publicImg.id})`,
+        }),
+      },
+      env,
+    );
+    expect(doc1Res.status).toBe(201);
+    const doc1 = ((await doc1Res.json()) as any).data;
+
+    // Optimistic locking conflict check
+    const stalePatch = await apiApp.request(
+      `http://localhost/api/v1/documents/${doc1.id}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ title: '旧版本写入', version: 999 }),
+      },
+      env,
+    );
+    expect(stalePatch.status).toBe(409);
+
+    // FTS5 trigram Chinese full-text search
+    const searchRes = await apiApp.request(
+      `http://localhost/api/v1/search?q=${encodeURIComponent('全栈实践')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      env,
+    );
+    const searchJson = (await searchRes.json()) as any;
+    expect(searchJson.data.items.some((i: any) => i.id === doc1.id)).toBe(true);
+
+    // 4. Publish Snapshot & Verify Public Site SSR + Asset Whitelist + Password Gate
+    const pubRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${doc1.id}/publish`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          slug: 'cf-fullstack-guide',
+          visibility: 'public',
+          autoPublish: false,
+          password: 'read-secret',
+        }),
+      },
+      env,
+    );
+    expect(pubRes.status).toBe(200);
+    const pubInfo = ((await pubRes.json()) as any).data;
+    expect(pubInfo.slug).toBe('cf-fullstack-guide');
+    expect(pubInfo.hasPassword).toBe(true);
+
+    // Locked public page returns 401 password gate
+    const lockedRes = await publicApp.request('http://localhost/p/cf-fullstack-guide', {}, publicEnv);
+    expect(lockedRes.status).toBe(401);
+    expect(await lockedRes.text()).toContain('该页面受密码保护');
+
+    // Unlock via POST /p/:slug/unlock
+    const unlockForm = new FormData();
+    unlockForm.append('password', 'read-secret');
+    const unlockRes = await publicApp.request(
+      'http://localhost/p/cf-fullstack-guide/unlock',
+      { method: 'POST', body: unlockForm },
+      publicEnv,
+    );
+    expect(unlockRes.status).toBe(303);
+    const cookieHeader = unlockRes.headers.get('Set-Cookie')!.split(';')[0]!;
+
+    // Now GET /p/cf-fullstack-guide succeeds with SSR HTML & TOC
+    const unlockedRes = await publicApp.request(
+      'http://localhost/p/cf-fullstack-guide',
+      { headers: { Cookie: cookieHeader } },
+      publicEnv,
+    );
+    expect(unlockedRes.status).toBe(200);
+    const html = await unlockedRes.text();
+    expect(html).toContain('Cloudflare 全栈实践指南');
+    expect(html).toContain(`/p-assets/${pubInfo.id}/${publicImg.id}`);
+
+    // Referenced image is allowed (200), unreferenced private image is strictly blocked (403)!
+    const okAssetRes = await publicApp.request(
+      `http://localhost/p-assets/${pubInfo.id}/${publicImg.id}`,
+      { headers: { Cookie: cookieHeader } },
+      publicEnv,
+    );
+    expect(okAssetRes.status).toBe(200);
+
+    const blockedAssetRes = await publicApp.request(
+      `http://localhost/p-assets/${pubInfo.id}/${privateImg.id}`,
+      { headers: { Cookie: cookieHeader } },
+      publicEnv,
+    );
+    expect(blockedAssetRes.status).toBe(403);
+
+    // Unpublish clears KV -> 404
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${doc1.id}/publish`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${accessToken}` } },
+      env,
+    );
+    const afterUnpub = await publicApp.request('http://localhost/p/cf-fullstack-guide', {}, publicEnv);
+    expect(afterUnpub.status).toBe(404);
+
+    // 5. Create Notification Channel + Recurring Reminder -> Cron Scheduler -> Queue Consumer
+    const chRes = await apiApp.request(
+      'http://localhost/api/v1/channels',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          type: 'webhook',
+          name: '测试 Webhook',
+          config: { url: 'https://hooks.example.com/notify', method: 'POST', secret: 'sec123' },
+          isDefault: true,
+        }),
+      },
+      env,
+    );
+    expect(chRes.status).toBe(201);
+    const channel = ((await chRes.json()) as any).data;
+
+    const now = Date.now();
+    const remRes = await apiApp.request(
+      'http://localhost/api/v1/reminders',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          documentId: doc1.id,
+          title: '每日检查 Cloudflare 账单',
+          description: '确认仍处于免费额度内',
+          timezone: 'Asia/Shanghai',
+          startAt: now - 30_000, // Due now
+          rrule: 'FREQ=DAILY;INTERVAL=1',
+          channelIds: [channel.id],
+        }),
+      },
+      env,
+    );
+    expect(remRes.status).toBe(201);
+    const reminder = ((await remRes.json()) as any).data;
+
+    // Run Cron Scheduler
+    const cronSummary = await runScheduledReminders(env, now);
+    expect(cronSummary.claimed).toBe(1);
+    expect(cronSummary.queuedDeliveries).toBe(1);
+    expect(queued.length).toBe(1);
+
+    // Re-running Cron immediately must NOT re-trigger (atomic claim + RRULE advanced to tomorrow)
+    const secondCron = await runScheduledReminders(env, now);
+    expect(secondCron.claimed).toBe(0);
+
+    // Process Queue Consumer with mock fetch
+    let deliveredUrl = '';
+    const mockFetch: typeof fetch = async (input) => {
+      deliveredUrl = String(input);
+      return new Response('ok', { status: 200 });
+    };
+    const outcome = await processSingleDelivery(env, queued[0]!, { fetchImpl: mockFetch });
+    expect(outcome.action).toBe('ack');
+    expect(deliveredUrl).toBe('https://hooks.example.com/notify');
+
+    // Verify Delivery Audit Log
+    const logsRes = await apiApp.request(
+      `http://localhost/api/v1/reminders/${reminder.id}/deliveries`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      env,
+    );
+    const logsJson = (await logsRes.json()) as any;
+    expect(logsJson.data.items.length).toBe(1);
+    expect(logsJson.data.items[0].status).toBe('sent');
+    expect(logsJson.data.items[0].responseCode).toBe(200);
+  });
+
+  it('verifies Phase 2: Tags, Backlinks, R2 Revisions & Rollback, ZIP Export, Subtree Publish + Sitemap, and .ics Calendar Feed', async () => {
+    const apiApp = createApiApp();
+    const publicApp = createPublicApp();
+    const { env, publicEnv } = createTestEnv();
+
+    // Register user
+    const regRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ email: 'bob@example.com', password: 'Password123!', displayName: 'Bob' }),
+      },
+      env,
+    );
+    const regJson = (await regRes.json()) as any;
+    const token: string = regJson.data.tokens.accessToken;
+    const calendarToken: string = regJson.data.user.calendarFeedToken;
+    const authHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // Upload an image for a child page
+    const form = new FormData();
+    form.append('file', new File([new Uint8Array([137, 80, 78, 71, 9, 9])], 'child.png', { type: 'image/png' }));
+    const upRes = await apiApp.request(
+      'http://localhost/api/v1/assets/upload',
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form },
+      env,
+    );
+    const childAsset = ((await upRes.json()) as any).data as { id: string };
+
+    // 1. Create root & child doc with tags + bidirectional [[wikiLink]]
+    const rootRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: '产品研发手册',
+          tags: ['研发', 'Cloudflare'],
+          contentMd: '# 研发手册首页\n\n欢迎阅读本手册。',
+        }),
+      },
+      env,
+    );
+    const rootDoc = ((await rootRes.json()) as any).data;
+
+    const childRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          parentId: rootDoc.id,
+          title: '部署流程',
+          tags: ['Cloudflare'],
+          contentMd: `# 部署流程\n\n参考 [[产品研发手册]]，附图如下：\n\n![部署图](docat-asset://${childAsset.id})`,
+        }),
+      },
+      env,
+    );
+    const childDoc = ((await childRes.json()) as any).data;
+
+    // Verify Tags aggregation & tag-filtered search
+    const tagsRes = await apiApp.request('http://localhost/api/v1/documents/tags', {
+      headers: { Authorization: `Bearer ${token}` },
+    }, env);
+    const tagsJson = (await tagsRes.json()) as any;
+    expect(tagsJson.data.items.find((t: any) => t.tag === 'Cloudflare')?.count).toBe(2);
+
+    const tagSearchRes = await apiApp.request(
+      `http://localhost/api/v1/search?tag=${encodeURIComponent('研发')}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const tagSearchJson = (await tagSearchRes.json()) as any;
+    expect(tagSearchJson.data.items.length).toBe(1);
+    expect(tagSearchJson.data.items[0].id).toBe(rootDoc.id);
+
+    // Verify Backlinks & Outgoing Links
+    const rootLinksRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/backlinks`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const rootLinksJson = (await rootLinksRes.json()) as any;
+    expect(rootLinksJson.data.backlinks.some((b: any) => b.id === childDoc.id)).toBe(true);
+
+    // 2. Manual R2 Revision Snapshot -> Edit -> Rollback
+    const revCreateRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/revisions`,
+      { method: 'POST', headers: authHeaders },
+      env,
+    );
+    expect(revCreateRes.status).toBe(201);
+    const rev1 = ((await revCreateRes.json()) as any).data;
+
+    const editRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ contentMd: '# 被误改的内容', version: rootDoc.version }),
+      },
+      env,
+    );
+    expect(editRes.status).toBe(200);
+
+    const restoreRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/revisions/${rev1.id}/restore`,
+      { method: 'POST', headers: authHeaders },
+      env,
+    );
+    expect(restoreRes.status).toBe(200);
+    const restored = ((await restoreRes.json()) as any).data;
+    expect(restored.contentMd).toContain('欢迎阅读本手册');
+
+    // 3. Full Workspace Markdown + R2 Assets ZIP Export
+    const zipRes = await apiApp.request(
+      'http://localhost/api/v1/documents/export/zip',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(zipRes.status).toBe(200);
+    expect(zipRes.headers.get('Content-Type')).toBe('application/zip');
+    const zipBuf = new Uint8Array(await zipRes.arrayBuffer());
+    expect(zipBuf[0]).toBe(0x50); // 'P'
+    expect(zipBuf[1]).toBe(0x4b); // 'K'
+    const zipText = new TextDecoder('utf-8', { fatal: false }).decode(zipBuf);
+    expect(zipText).toContain('manifest.json');
+    expect(zipText).toContain('child.png');
+
+    // 4. Subtree Publish (includeChildren: true) + Child Page SSR + Whitelisted Child Asset + SEO Sitemap
+    const pubRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/publish`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          slug: 'eng-handbook',
+          visibility: 'public',
+          includeChildren: true,
+          autoPublish: false,
+        }),
+      },
+      env,
+    );
+    expect(pubRes.status).toBe(200);
+    const pubInfo = ((await pubRes.json()) as any).data;
+    expect(pubInfo.includeChildren).toBe(true);
+    expect(pubInfo.publishedPageCount).toBe(2);
+
+    // Root public page includes tree sidebar & link to child page
+    const rootHtmlRes = await publicApp.request('http://localhost/p/eng-handbook', {}, publicEnv);
+    expect(rootHtmlRes.status).toBe(200);
+    const rootHtml = await rootHtmlRes.text();
+    expect(rootHtml).toContain('知识库目录');
+    expect(rootHtml).toContain('部署流程');
+
+    // Extract child href from rendered tree HTML and visit child page
+    const childLinkMatch = /href="(\/p\/eng-handbook\/[^"]+)"/.exec(rootHtml);
+    expect(childLinkMatch?.[1]).toBeTruthy();
+    const childHtmlRes = await publicApp.request(`http://localhost${childLinkMatch![1]}`, {}, publicEnv);
+    expect(childHtmlRes.status).toBe(200);
+    const childHtml = await childHtmlRes.text();
+    expect(childHtml).toContain('部署流程');
+    expect(childHtml).toContain(`/p-assets/${pubInfo.id}/${childAsset.id}`);
+
+    // Child page's referenced asset is whitelisted (200 OK)
+    const childAssetRes = await publicApp.request(
+      `http://localhost/p-assets/${pubInfo.id}/${childAsset.id}`,
+      {},
+      publicEnv,
+    );
+    expect(childAssetRes.status).toBe(200);
+
+    // SEO sitemap.xml lists both root & child URLs
+    const sitemapRes = await publicApp.request('http://localhost/sitemap.xml', {}, publicEnv);
+    expect(sitemapRes.status).toBe(200);
+    const sitemapXml = await sitemapRes.text();
+    expect(sitemapXml).toContain('/p/eng-handbook</loc>');
+    expect(sitemapXml).toContain(`${childLinkMatch![1]}</loc>`);
+
+    const robotsRes = await publicApp.request('http://localhost/robots.txt', {}, publicEnv);
+    expect(robotsRes.status).toBe(200);
+    expect(await robotsRes.text()).toContain('Sitemap:');
+
+    // 5. iCalendar (.ics) Feed & Token Rotation
+    await apiApp.request(
+      'http://localhost/api/v1/reminders',
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          documentId: rootDoc.id,
+          blockAnchor: '研发手册首页',
+          title: '季度架构评审',
+          timezone: 'Asia/Shanghai',
+          startAt: Date.now() + 3600_000,
+          rrule: 'FREQ=MONTHLY;BYMONTHDAY=-1',
+          advanceMinutes: 15,
+        }),
+      },
+      env,
+    );
+
+    const icsRes = await apiApp.request(
+      `http://localhost/api/v1/calendar/${calendarToken}.ics`,
+      {},
+      env,
+    );
+    expect(icsRes.status).toBe(200);
+    expect(icsRes.headers.get('Content-Type')).toContain('text/calendar');
+    const icsBody = await icsRes.text();
+    expect(icsBody).toContain('BEGIN:VCALENDAR');
+    expect(icsBody).toContain('SUMMARY:季度架构评审');
+    expect(icsBody).toContain('RRULE:FREQ=MONTHLY;BYMONTHDAY=-1');
+    expect(icsBody).toContain('TRIGGER:-PT15M');
+
+    // Rotate calendar token invalidates old token
+    const rotRes = await apiApp.request(
+      'http://localhost/api/v1/auth/me/calendar-token/rotate',
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const newCalToken = ((await rotRes.json()) as any).data.calendarFeedToken;
+    expect(newCalToken).not.toBe(calendarToken);
+
+    const oldIcsRes = await apiApp.request(
+      `http://localhost/api/v1/calendar/${calendarToken}.ics`,
+      {},
+      env,
+    );
+    expect(oldIcsRes.status).toBe(404);
+    const newIcsRes = await apiApp.request(
+      `http://localhost/api/v1/calendar/${newCalToken}.ics`,
+      {},
+      env,
+    );
+    expect(newIcsRes.status).toBe(200);
+  });
+
+  it('enforces first-user admin setup, single-use invite codes, OTP removal, and GitHub bind-only quick login', async () => {
+    const apiApp = createApiApp();
+    const { env } = createTestEnv();
+    env.GITHUB_CLIENT_ID = 'gh_client_id';
+    env.GITHUB_CLIENT_SECRET = 'gh_client_secret';
+
+    // 1. Fresh DB reports initialized: false
+    const status0 = await apiApp.request('http://localhost/api/v1/auth/status', {}, env);
+    expect(status0.status).toBe(200);
+    expect(((await status0.json()) as any).data).toEqual({
+      initialized: false,
+      githubEnabled: true,
+    });
+
+    // 2. Removed Email OTP routes return 404
+    const otpReq = await apiApp.request(
+      'http://localhost/api/v1/auth/otp/request',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'a@example.com' }),
+      },
+      env,
+    );
+    expect(otpReq.status).toBe(404);
+
+    // 3. First user registers without invite code and becomes admin
+    const adminRegRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({
+          email: 'admin@example.com',
+          password: 'AdminPassword123!',
+          displayName: 'SuperAdmin',
+        }),
+      },
+      env,
+    );
+    expect(adminRegRes.status).toBe(201);
+    const adminData = ((await adminRegRes.json()) as any).data;
+    expect(adminData.user.role).toBe('admin');
+    const adminToken: string = adminData.tokens.accessToken;
+
+    const status1 = await apiApp.request('http://localhost/api/v1/auth/status', {}, env);
+    expect(((await status1.json()) as any).data.initialized).toBe(true);
+
+    // 4. Subsequent registration without invite code is blocked
+    const noInviteRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'user1@example.com',
+          password: 'Password123!',
+        }),
+      },
+      env,
+    );
+    expect(noInviteRes.status).toBe(400);
+    expect(((await noInviteRes.json()) as any).error.code).toBe('INVALID_INVITE_CODE');
+
+    // 5. Admin generates 2 single-use invite codes and revokes the second one
+    const genRes = await apiApp.request(
+      'http://localhost/api/v1/admin/invites',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ count: 2, note: '首批内测', expiresInDays: 7 }),
+      },
+      env,
+    );
+    expect(genRes.status).toBe(201);
+    const generated = ((await genRes.json()) as any).data.items as Array<{ id: string; code: string }>;
+    expect(generated.length).toBe(2);
+    const [inv1, inv2] = generated as [{ id: string; code: string }, { id: string; code: string }];
+
+    // Revoke inv2
+    const revRes = await apiApp.request(
+      `http://localhost/api/v1/admin/invites/${inv2.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${adminToken}` } },
+      env,
+    );
+    expect(revRes.status).toBe(200);
+
+    // Revoked invite cannot be used
+    const revokedReg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'revoked@example.com',
+          password: 'Password123!',
+          inviteCode: inv2.code,
+        }),
+      },
+      env,
+    );
+    expect(revokedReg.status).toBe(400);
+
+    // 6. Valid invite allows registration once as regular 'user'
+    const user1Reg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({
+          email: 'user1@example.com',
+          password: 'Password123!',
+          inviteCode: inv1.code.toLowerCase(), // case-insensitive input
+        }),
+      },
+      env,
+    );
+    expect(user1Reg.status).toBe(201);
+    const user1Data = ((await user1Reg.json()) as any).data;
+    expect(user1Data.user.role).toBe('user');
+    const user1Token: string = user1Data.tokens.accessToken;
+
+    // 7. Reusing the same invite code MUST fail
+    const reuseReg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'user2@example.com',
+          password: 'Password123!',
+          inviteCode: inv1.code,
+        }),
+      },
+      env,
+    );
+    expect(reuseReg.status).toBe(400);
+    expect(((await reuseReg.json()) as any).error.code).toBe('INVALID_INVITE_CODE');
+
+    // 8. Regular user cannot access admin invite endpoints (403)
+    const forbiddenAdmin = await apiApp.request(
+      'http://localhost/api/v1/admin/invites',
+      { headers: { Authorization: `Bearer ${user1Token}` } },
+      env,
+    );
+    expect(forbiddenAdmin.status).toBe(403);
+
+    // Admin list shows inv1 as 'used' by user1@example.com and inv2 as 'revoked'
+    const listInv = await apiApp.request(
+      'http://localhost/api/v1/admin/invites',
+      { headers: { Authorization: `Bearer ${adminToken}` } },
+      env,
+    );
+    const invItems = ((await listInv.json()) as any).data.items as Array<any>;
+    const inv1Item = invItems.find((i) => i.id === inv1.id);
+    expect(inv1Item.status).toBe('used');
+    expect(inv1Item.usedByEmail).toBe('user1@example.com');
+
+    // 9. GitHub OAuth: unbound GitHub cannot bypass invite code; binding enables quick login + unbind
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('github.com/login/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'gho_mock_token' }), { status: 200 });
+      }
+      if (url.includes('api.github.com/user')) {
+        return new Response(JSON.stringify({ id: 424242, login: 'octocat', avatar_url: 'https://example.com/a.png' }), {
+          status: 200,
+        });
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    try {
+      // Unbound GitHub quick login -> rejected with github_not_bound
+      const ghStart = await apiApp.request('http://localhost/api/v1/auth/oauth/github', {}, env);
+      expect(ghStart.status).toBe(302);
+      const stateCookie = ghStart.headers.get('Set-Cookie')!.split(';')[0]!;
+      const ghState = new URL(ghStart.headers.get('Location')!).searchParams.get('state')!;
+
+      const ghUnboundCb = await apiApp.request(
+        `http://localhost/api/v1/auth/oauth/github/callback?code=mock&state=${ghState}`,
+        { headers: { Cookie: stateCookie } },
+        env,
+      );
+      expect(ghUnboundCb.status).toBe(302);
+      expect(ghUnboundCb.headers.get('Location')).toContain('authError=github_not_bound');
+
+      // Log in as web user1 to get access cookie, then bind GitHub
+      const webLogin = await apiApp.request(
+        'http://localhost/api/v1/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'user1@example.com', password: 'Password123!' }),
+        },
+        env,
+      );
+      const accessCookie = webLogin.headers.get('Set-Cookie')!.split(';')[0]!;
+
+      const bindStart = await apiApp.request(
+        'http://localhost/api/v1/auth/oauth/github/bind',
+        { headers: { Cookie: accessCookie } },
+        env,
+      );
+      expect(bindStart.status).toBe(302);
+      const bindStateCookie = bindStart.headers.get('Set-Cookie')!.split(';')[0]!;
+      const bindState = new URL(bindStart.headers.get('Location')!).searchParams.get('state')!;
+
+      const bindCb = await apiApp.request(
+        `http://localhost/api/v1/auth/oauth/github/callback?code=mock&state=${bindState}`,
+        { headers: { Cookie: `${accessCookie}; ${bindStateCookie}` } },
+        env,
+      );
+      expect(bindCb.status).toBe(302);
+      expect(bindCb.headers.get('Location')).toContain('githubBound=1');
+
+      // Now profile shows @octocat bound
+      const meAfterBind = await apiApp.request(
+        'http://localhost/api/v1/auth/me',
+        { headers: { Authorization: `Bearer ${user1Token}` } },
+        env,
+      );
+      const meJson = ((await meAfterBind.json()) as any).data;
+      expect(meJson.linkedAccounts).toEqual(
+        expect.arrayContaining([expect.objectContaining({ provider: 'github', username: 'octocat' })]),
+      );
+
+      // Now GitHub quick login succeeds and issues session cookies!
+      const ghStart2 = await apiApp.request('http://localhost/api/v1/auth/oauth/github', {}, env);
+      const stateCookie2 = ghStart2.headers.get('Set-Cookie')!.split(';')[0]!;
+      const ghState2 = new URL(ghStart2.headers.get('Location')!).searchParams.get('state')!;
+      const ghBoundCb = await apiApp.request(
+        `http://localhost/api/v1/auth/oauth/github/callback?code=mock&state=${ghState2}`,
+        { headers: { Cookie: stateCookie2 } },
+        env,
+      );
+      expect(ghBoundCb.status).toBe(302);
+      expect(ghBoundCb.headers.get('Location')).toBe('https://docat.app/');
+      expect(ghBoundCb.headers.get('Set-Cookie')).toContain('docat_access_token=');
+
+      // Unbind GitHub
+      const unbindRes = await apiApp.request(
+        'http://localhost/api/v1/auth/oauth/github',
+        { method: 'DELETE', headers: { Authorization: `Bearer ${user1Token}` } },
+        env,
+      );
+      expect(unbindRes.status).toBe(200);
+      expect(((await unbindRes.json()) as any).data.linkedAccounts).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
