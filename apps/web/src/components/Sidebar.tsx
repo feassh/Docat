@@ -10,9 +10,7 @@ import {
   Moon,
   Plus,
   Search,
-  Send,
   Settings,
-  ShieldCheck,
   Star,
   Sun,
   Tag,
@@ -21,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type DragEvent } from 'react';
 
-export type ActiveTab = 'doc' | 'reminders' | 'subscriptions' | 'channels' | 'settings' | 'trash' | 'admin';
+export type ActiveTab = 'doc' | 'reminders' | 'subscriptions' | 'settings' | 'trash';
 
 interface SidebarProps {
   user: UserProfile;
@@ -288,19 +286,6 @@ export function Sidebar({
           <CreditCard className="w-4 h-4 text-rose-500" />
           订阅记录
         </button>
-
-        <button
-          type="button"
-          onClick={() => onSelectTab('channels')}
-          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm cursor-pointer ${
-            activeTab === 'channels'
-              ? 'bg-neutral-200/80 dark:bg-neutral-800 font-medium'
-              : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
-          }`}
-        >
-          <Send className="w-4 h-4 text-emerald-500" />
-          推送渠道
-        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto py-1">
@@ -375,20 +360,6 @@ export function Sidebar({
 
       {/* Footer Nav */}
       <div className="p-2 border-t border-neutral-200/70 dark:border-neutral-800 space-y-0.5 text-sm">
-        {user.role === 'admin' && (
-          <button
-            type="button"
-            onClick={() => onSelectTab('admin')}
-            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer ${
-              activeTab === 'admin'
-                ? 'bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium'
-                : 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/30'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            邀请码管理
-          </button>
-        )}
         <button
           type="button"
           onClick={() => onSelectTab('trash')}
@@ -411,7 +382,7 @@ export function Sidebar({
           }`}
         >
           <Settings className="w-4 h-4" />
-          设置与导出
+          设置
         </button>
         <button
           type="button"

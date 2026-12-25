@@ -34,6 +34,7 @@ interface SubscriptionsViewProps {
   docs: DocumentTreeNode[];
   channels: ChannelSummary[];
   onOpenDoc: (docId: string) => void;
+  onOpenChannelSettings?: () => void;
 }
 
 const CATEGORIES = ['云服务', 'AI 服务', '流媒体', '效率工具', '域名/主机', '会员/购物', '通信/网络', '生活/其他'];
@@ -88,7 +89,13 @@ function formatCycle(cycle: BillingCycle, interval: number): string {
   return interval === 1 ? `每${unit === '个月' ? '月' : unit}` : `每 ${interval} ${unit}`;
 }
 
-export function SubscriptionsView({ user, docs, channels, onOpenDoc }: SubscriptionsViewProps) {
+export function SubscriptionsView({
+  user,
+  docs,
+  channels,
+  onOpenDoc,
+  onOpenChannelSettings,
+}: SubscriptionsViewProps) {
   const [displayCurrency, setDisplayCurrency] = useState('CNY');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'paused' | 'cancelled'>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -1047,8 +1054,20 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                     <div>
                       <div className="text-[11px] text-neutral-500 mb-1.5">选择推送渠道</div>
                       {channels.length === 0 ? (
-                        <div className="text-xs text-amber-600">
-                          尚未配置推送渠道，请先前往「推送渠道」添加飞书/钉钉/企微/TG/Bark/Email/Webhook 等。
+                        <div className="text-xs text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                          <span>尚未配置推送渠道，请先前往「设置 → 推送渠道」添加飞书/钉钉/企微/TG/Bark/Email/Webhook 等。</span>
+                          {onOpenChannelSettings && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setModalOpen(false);
+                                onOpenChannelSettings();
+                              }}
+                              className="font-medium underline hover:opacity-80 cursor-pointer shrink-0"
+                            >
+                              前往配置 →
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div className="flex flex-wrap gap-2">

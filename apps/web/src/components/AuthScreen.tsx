@@ -10,7 +10,7 @@ interface AuthScreenProps {
 type Mode = 'login' | 'register';
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
-  github_not_bound: '该 GitHub 账号尚未绑定任何 Docat 账号。请先使用邮箱密码（或邀请码注册）登录后，在「设置与导出」中绑定 GitHub。',
+  github_not_bound: '该 GitHub 账号尚未绑定任何 Docat 账号。请先使用邮箱密码（或邀请码注册）登录后，在「设置 → 账号与偏好」中绑定 GitHub。',
   github_already_bound: '该 GitHub 账号已被其他用户绑定，无法重复绑定。',
   oauth_state_invalid: 'GitHub 授权状态已过期或校验失败，请重试。',
   github_exchange_failed: 'GitHub 授权交换失败，请检查 OAuth 配置或稍后重试。',

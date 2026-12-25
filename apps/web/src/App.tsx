@@ -1,13 +1,11 @@
 import type { ChannelSummary, DocumentTreeNode, TagSummary, UserProfile } from '@docat/shared';
 import { FilePlus2, Loader2, Menu, Search } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { AdminInvitesView } from './components/AdminInvitesView';
 import { AuthScreen } from './components/AuthScreen';
-import { ChannelsView } from './components/ChannelsView';
 import { DocumentWorkspace } from './components/DocumentWorkspace';
 import { RemindersView } from './components/RemindersView';
 import { SearchModal } from './components/SearchModal';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type SettingsSection } from './components/SettingsView';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { SubscriptionsView } from './components/SubscriptionsView';
 import { TrashView } from './components/TrashView';
@@ -17,10 +15,8 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   doc: '文档',
   reminders: '日程提醒',
   subscriptions: '订阅记录',
-  channels: '推送渠道',
-  settings: '设置与导出',
+  settings: '设置',
   trash: '回收站',
-  admin: '邀请码管理',
 };
 
 export function App() {
@@ -30,6 +26,7 @@ export function App() {
   const [tags, setTags] = useState<TagSummary[]>([]);
   const [channels, setChannels] = useState<ChannelSummary[]>([]);
   const [activeTab, setActiveTab] = useState<ActiveTab>('doc');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInitialTag, setSearchInitialTag] = useState('');
@@ -100,8 +97,21 @@ export function App() {
         }
 
         const params = new URLSearchParams(window.location.search);
-        if (params.get('tab') === 'settings') {
+        const tabParam = params.get('tab');
+        const sectionParam = params.get('section');
+        if (tabParam === 'settings' || tabParam === 'channels' || tabParam === 'admin') {
           setActiveTab('settings');
+          if (params.get('githubBound') === '1' || params.get('authError')) {
+            setSettingsSection('general');
+          } else if (tabParam === 'channels' || sectionParam === 'channels') {
+            setSettingsSection('channels');
+          } else if ((tabParam === 'admin' || sectionParam === 'invites') && profile.role === 'admin') {
+            setSettingsSection('invites');
+          } else if (sectionParam === 'data') {
+            setSettingsSection('data');
+          } else {
+            setSettingsSection('general');
+          }
         }
       })
       .catch(() => {
@@ -147,6 +157,13 @@ export function App() {
     setTags([]);
     setChannels([]);
     setActiveDocId(null);
+    setSettingsSection('general');
+    setMobileMenuOpen(false);
+  }
+
+  function openSettings(section: SettingsSection = 'general') {
+    setSettingsSection(section === 'invites' && user?.role !== 'admin' ? 'general' : section);
+    setActiveTab('settings');
     setMobileMenuOpen(false);
   }
 
@@ -275,6 +292,7 @@ export function App() {
               setActiveDocId(id);
               setActiveTab('doc');
             }}
+            onOpenChannelSettings={() => openSettings('channels')}
           />
         )}
 
@@ -287,18 +305,20 @@ export function App() {
               setActiveDocId(id);
               setActiveTab('doc');
             }}
+            onOpenChannelSettings={() => openSettings('channels')}
           />
         )}
 
-        {activeTab === 'channels' && (
-          <ChannelsView channels={channels} onChanged={() => void loadWorkspaceData(true)} />
-        )}
-
         {activeTab === 'settings' && (
-          <SettingsView user={user} onUpdated={(u) => setUser(u)} />
+          <SettingsView
+            user={user}
+            channels={channels}
+            activeSection={settingsSection}
+            onSelectSection={setSettingsSection}
+            onUpdated={(u) => setUser(u)}
+            onChannelsChanged={() => void loadWorkspaceData(true)}
+          />
         )}
-
-        {activeTab === 'admin' && user.role === 'admin' && <AdminInvitesView />}
 
         {activeTab === 'trash' && (
           <TrashView

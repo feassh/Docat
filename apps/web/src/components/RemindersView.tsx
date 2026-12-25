@@ -29,6 +29,7 @@ interface RemindersViewProps {
   docs: DocumentTreeNode[];
   channels: ChannelSummary[];
   onOpenDoc: (docId: string) => void;
+  onOpenChannelSettings?: () => void;
 }
 
 function toDatetimeLocalValue(ms: number): string {
@@ -37,7 +38,13 @@ function toDatetimeLocalValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersViewProps) {
+export function RemindersView({
+  user,
+  docs,
+  channels,
+  onOpenDoc,
+  onOpenChannelSettings,
+}: RemindersViewProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'snoozed' | 'completed'>('all');
   const [items, setItems] = useState<ReminderItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -276,7 +283,16 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
               当前没有日程提醒
             </div>
             <p className="text-xs text-neutral-400 mt-1">
-              可先在「推送渠道」配置多平台推送，再新建单次或 RRULE 循环提醒。
+              可先在「设置 → 推送渠道」配置多平台推送，再新建单次或 RRULE 循环提醒。
+              {onOpenChannelSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenChannelSettings}
+                  className="ml-1.5 text-indigo-600 dark:text-indigo-400 hover:underline font-medium cursor-pointer"
+                >
+                  前往配置 →
+                </button>
+              )}
             </p>
           </div>
         ) : (
@@ -586,8 +602,20 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
                   推送渠道
                 </label>
                 {channels.length === 0 ? (
-                  <div className="text-xs text-amber-600 bg-amber-50 dark:bg-amber-950/30 rounded-lg p-2.5">
-                    尚未配置推送渠道，请先前往左侧「推送渠道」添加平台渠道。
+                  <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <span>尚未配置推送渠道，请先前往「设置 → 推送渠道」添加平台渠道。</span>
+                    {onOpenChannelSettings && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalOpen(false);
+                          onOpenChannelSettings();
+                        }}
+                        className="font-medium underline hover:opacity-80 cursor-pointer shrink-0"
+                      >
+                        前往配置 →
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2">
