@@ -65,7 +65,7 @@ export function SearchModal({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="全文搜索文档标题与 Markdown 内容（D1 FTS5）..."
+            placeholder="搜索文档标题与 Markdown 内容（D1 FTS5）..."
             className="flex-1 bg-transparent text-sm focus:outline-none"
           />
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer">

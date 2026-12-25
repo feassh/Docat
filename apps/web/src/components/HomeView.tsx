@@ -236,7 +236,7 @@ export function HomeView({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-xs sm:text-sm font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
             >
               <Search className="w-4 h-4 text-neutral-400" />
-              <span>全文搜索</span>
+              <span>搜索</span>
               <kbd className="hidden sm:inline text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-400">
                 Ctrl K
               </kbd>

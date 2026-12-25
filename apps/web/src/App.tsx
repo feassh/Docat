@@ -25,7 +25,7 @@ import {
 } from './lib/route';
 
 const TAB_TITLES: Record<ActiveTab, string> = {
-  home: '总览主页',
+  home: '总览',
   doc: '文档',
   reminders: '日程提醒',
   subscriptions: '订阅记录',

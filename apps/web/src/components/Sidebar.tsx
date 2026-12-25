@@ -223,7 +223,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => onSelectTab('home')}
-            title="回到总览主页"
+            title="回到总览"
             className="flex items-center gap-2 min-w-0 text-left hover:opacity-80 transition cursor-pointer"
           >
             <span className="text-lg">🐱</span>
@@ -264,7 +264,7 @@ export function Sidebar({
           }`}
         >
           <Home className="w-4 h-4 text-sky-500" />
-          总览主页
+          总览
         </button>
 
         <button
@@ -274,7 +274,7 @@ export function Sidebar({
         >
           <span className="flex items-center gap-2">
             <Search className="w-4 h-4 text-neutral-400" />
-            全文搜索
+            搜索
           </span>
           <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-200/80 dark:bg-neutral-800 text-neutral-500">
             Ctrl K
