@@ -188,7 +188,7 @@ export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: P
             </div>
           </label>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                 可见性与 SEO

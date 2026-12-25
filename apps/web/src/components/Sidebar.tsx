@@ -17,6 +17,7 @@ import {
   Sun,
   Tag,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useMemo, useState, type DragEvent } from 'react';
 
@@ -29,6 +30,8 @@ interface SidebarProps {
   activeTab: ActiveTab;
   activeDocId: string | null;
   darkMode: boolean;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
   onToggleDarkMode: () => void;
   onSelectTab: (tab: ActiveTab) => void;
   onSelectDoc: (id: string) => void;
@@ -51,6 +54,8 @@ export function Sidebar({
   activeTab,
   activeDocId,
   darkMode,
+  mobileOpen,
+  onCloseMobile,
   onToggleDarkMode,
   onSelectTab,
   onSelectDoc,
@@ -186,7 +191,7 @@ export function Sidebar({
                 setExpanded((prev) => ({ ...prev, [node.id]: true }));
                 onCreateDoc(node.id);
               }}
-              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 transition"
+              className="opacity-70 md:opacity-0 md:group-hover:opacity-100 p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 transition"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -199,25 +204,48 @@ export function Sidebar({
   }
 
   return (
-    <aside className="w-64 shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/60 flex flex-col h-screen">
-      {/* Workspace Header */}
-      <div className="px-3.5 py-3 flex items-center justify-between border-b border-neutral-200/70 dark:border-neutral-800">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-lg">🐱</span>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{user.workspaceName}</div>
-            <div className="text-[11px] text-neutral-500 truncate">{user.email ?? user.displayName}</div>
+    <>
+      {/* Mobile Backdrop */}
+      {mobileOpen && (
+        <div
+          onClick={onCloseMobile}
+          className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[82vw] md:static md:w-64 md:max-w-none shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 md:bg-neutral-50/70 md:dark:bg-neutral-900/60 flex flex-col h-dvh md:h-full shadow-xl md:shadow-none transition-transform duration-200 ease-out ${
+          mobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+        }`}
+      >
+        {/* Workspace Header */}
+        <div className="px-3.5 py-3 flex items-center justify-between border-b border-neutral-200/70 dark:border-neutral-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-lg">🐱</span>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold truncate">{user.workspaceName}</div>
+              <div className="text-[11px] text-neutral-500 truncate">{user.email ?? user.displayName}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleDarkMode}
+              title="切换明暗主题"
+              className="p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              title="收起侧边栏"
+              className="md:hidden p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onToggleDarkMode}
-          title="切换明暗主题"
-          className="p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 cursor-pointer"
-        >
-          {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
-      </div>
 
       {/* Quick Actions */}
       <div className="p-2 space-y-0.5">
@@ -395,5 +423,6 @@ export function Sidebar({
         </button>
       </div>
     </aside>
+    </>
   );
 }

@@ -339,8 +339,8 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
   }, [analytics]);
 
   return (
-    <div className="flex-1 h-screen overflow-y-auto">
-      <div className="max-w-5xl mx-auto px-6 py-8 space-y-6">
+    <div className="flex-1 min-w-0 h-full overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -508,14 +508,14 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="relative">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:flex-initial">
               <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-2" />
               <input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="筛选订阅..."
-                className="w-40 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-transparent pl-8 pr-2.5 py-1.5 text-xs"
+                className="w-full sm:w-40 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-transparent pl-8 pr-2.5 py-1.5 text-xs"
               />
             </div>
             <select
@@ -642,8 +642,8 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                     </div>
 
                     {/* Right Price & Action Buttons */}
-                    <div className="flex flex-col items-end gap-2 shrink-0">
-                      <div className="text-right">
+                    <div className="flex sm:flex-col items-center sm:items-end justify-between w-full sm:w-auto gap-2 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-neutral-100 dark:border-neutral-800">
+                      <div className="sm:text-right">
                         <div className="text-lg font-bold tracking-tight">
                           {formatMoney(sub.price, sub.currency)}
                           <span className="text-xs font-normal text-neutral-500 ml-1">
@@ -836,7 +836,7 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     单周期金额 *
@@ -881,7 +881,7 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     计费间隔
@@ -922,7 +922,7 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     分类
@@ -958,7 +958,7 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     官网 / 管理地址（可选）
@@ -1016,7 +1016,7 @@ export function SubscriptionsView({ user, docs, channels, onOpenDoc }: Subscript
 
                 {notifyEnabled && (
                   <>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[11px] text-neutral-500 mb-1">提前提醒天数</label>
                         <input

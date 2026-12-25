@@ -83,8 +83,8 @@ export function AdminInvitesView() {
   }
 
   return (
-    <div className="flex-1 h-screen overflow-y-auto">
-      <div className="max-w-4xl mx-auto px-6 py-8 space-y-6">
+    <div className="flex-1 min-w-0 h-full overflow-y-auto">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
         <div>
           <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
             <ShieldCheck className="w-6 h-6 text-indigo-500" />

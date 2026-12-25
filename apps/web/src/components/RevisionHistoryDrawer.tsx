@@ -126,9 +126,9 @@ export function RevisionHistoryDrawer({
           </div>
         )}
 
-        <div className="flex-1 grid grid-cols-1 md:grid-cols-3 min-h-0">
+        <div className="flex-1 flex flex-col md:grid md:grid-cols-3 min-h-0">
           {/* Revision List */}
-          <div className="border-r border-neutral-200 dark:border-neutral-800 overflow-y-auto p-3 space-y-1.5">
+          <div className="max-h-48 md:max-h-none border-b md:border-b-0 md:border-r border-neutral-200 dark:border-neutral-800 overflow-y-auto p-3 space-y-1.5 shrink-0">
             {loading ? (
               <div className="py-10 text-center text-xs text-neutral-400">加载快照列表...</div>
             ) : items.length === 0 ? (

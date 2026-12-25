@@ -185,8 +185,8 @@ export function ChannelsView({ channels, onChanged }: ChannelsViewProps) {
   };
 
   return (
-    <div className="flex-1 h-screen overflow-y-auto">
-      <div className="max-w-4xl mx-auto px-6 py-8">
+    <div className="flex-1 min-w-0 h-full overflow-y-auto">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8">
         <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
           <div>
             <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
@@ -330,7 +330,7 @@ export function ChannelsView({ channels, onChanged }: ChannelsViewProps) {
                 <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
                   选择推送平台
                 </label>
-                <div className="grid grid-cols-5 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                   {(Object.keys(CHANNEL_META) as ChannelType[]).map((t) => (
                     <button
                       key={t}
@@ -461,7 +461,7 @@ export function ChannelsView({ channels, onChanged }: ChannelsViewProps) {
                       className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm font-mono"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                         Device Key *
@@ -533,7 +533,7 @@ export function ChannelsView({ channels, onChanged }: ChannelsViewProps) {
                       className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-xs font-mono"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                         订阅公钥 p256dh *
@@ -557,7 +557,7 @@ export function ChannelsView({ channels, onChanged }: ChannelsViewProps) {
                       />
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                         VAPID 公钥（可选，留空用服务端）

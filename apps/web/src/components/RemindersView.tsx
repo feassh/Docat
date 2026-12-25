@@ -200,8 +200,8 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
   }
 
   return (
-    <div className="flex-1 h-screen overflow-y-auto">
-      <div className="max-w-4xl mx-auto px-6 py-8">
+    <div className="flex-1 min-w-0 h-full overflow-y-auto">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8">
         <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
           <div>
             <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
@@ -286,7 +286,7 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
                 key={item.id}
                 className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4"
               >
-                <div className="flex items-start justify-between gap-4">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
@@ -515,7 +515,7 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     开始时间 *
@@ -546,7 +546,7 @@ export function RemindersView({ user, docs, channels, onOpenDoc }: RemindersView
               {/* Visual RFC 5545 RRULE Builder */}
               <RRuleBuilder value={rrule} onChange={setRrule} />
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     优先级

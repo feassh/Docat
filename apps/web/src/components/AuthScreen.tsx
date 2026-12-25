@@ -111,8 +111,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const isSetup = !status.initialized;
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-neutral-50 dark:bg-neutral-950 px-4">
-      <div className="w-full max-w-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl shadow-sm p-8">
+    <div className="min-h-dvh flex items-center justify-center bg-neutral-50 dark:bg-neutral-950 px-4 py-6">
+      <div className="w-full max-w-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl shadow-sm p-5 sm:p-8">
         <div className="flex items-center gap-3 mb-2">
           <div className="w-10 h-10 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 flex items-center justify-center text-xl">
             🐱

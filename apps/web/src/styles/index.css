@@ -2,12 +2,28 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Hide scrollbar on compact horizontal mobile toolbars while preserving touch scrolling */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* Notion-inspired TipTap editor styling */
 .docat-editor .ProseMirror {
   outline: none;
-  min-height: 460px;
+  min-height: 320px;
   line-height: 1.75;
   font-size: 15.5px;
+  word-break: break-word;
+}
+
+@media (min-width: 640px) {
+  .docat-editor .ProseMirror {
+    min-height: 460px;
+  }
 }
 
 .docat-editor .ProseMirror p.is-editor-empty:first-child::before {
@@ -135,6 +151,8 @@
   width: 100%;
   margin: 1rem 0;
   font-size: 0.92rem;
+  display: block;
+  overflow-x: auto;
 }
 
 .docat-editor .ProseMirror th,

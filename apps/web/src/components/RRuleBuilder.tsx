@@ -131,7 +131,7 @@ export function RRuleBuilder({ value, onChange }: RRuleBuilderProps) {
       </div>
 
       {/* Frequency Selector */}
-      <div className="grid grid-cols-5 gap-1">
+      <div className="grid grid-cols-3 sm:grid-cols-5 gap-1">
         {(
           [
             ['NONE', '不重复'],
@@ -176,7 +176,7 @@ export function RRuleBuilder({ value, onChange }: RRuleBuilderProps) {
           {freq === 'WEEKLY' && (
             <div className="space-y-1.5">
               <div className="text-[11px] text-neutral-500">重复星期</div>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {WEEKDAYS.map((wd) => {
                   const active = byDay.includes(wd.code);
                   return (

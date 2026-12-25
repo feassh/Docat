@@ -259,8 +259,8 @@ export function MarkdownEditor({ docId, docTitle, value, onChange }: MarkdownEdi
         }}
       />
 
-      {/* Toolbar */}
-      <div className="sticky top-0 z-10 flex flex-wrap items-center gap-0.5 py-2 mb-4 bg-white/90 dark:bg-neutral-950/90 backdrop-blur border-y border-neutral-200/80 dark:border-neutral-800">
+      {/* Toolbar: single horizontal swipe row on mobile, wraps cleanly on desktop */}
+      <div className="sticky top-0 z-10 flex items-center sm:flex-wrap gap-0.5 py-2 mb-4 bg-white/95 dark:bg-neutral-950/95 backdrop-blur border-y border-neutral-200/80 dark:border-neutral-800 overflow-x-auto no-scrollbar">
         {!sourceMode && editor && (
           <>
             <button type="button" title="一级标题" onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()} className={toolBtn(editor.isActive('heading', { level: 1 }))}>
@@ -325,24 +325,25 @@ export function MarkdownEditor({ docId, docTitle, value, onChange }: MarkdownEdi
           </>
         )}
 
-        <div className="ml-auto flex items-center gap-1.5">
-          {uploading && <span className="text-xs text-blue-600 dark:text-blue-400">正在上传 R2...</span>}
+        <div className="ml-auto flex items-center gap-1.5 shrink-0 pl-2">
+          {uploading && <span className="text-xs text-blue-600 dark:text-blue-400 whitespace-nowrap">上传中...</span>}
           <button
             type="button"
             onClick={toggleSourceMode}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            className="flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap cursor-pointer"
           >
             <FileCode2 className="w-3.5 h-3.5" />
-            {sourceMode ? '返回块编辑' : 'Markdown 源码'}
+            <span className="sm:hidden">{sourceMode ? '预览' : '源码'}</span>
+            <span className="hidden sm:inline">{sourceMode ? '返回块编辑' : 'Markdown 源码'}</span>
           </button>
           <button
             type="button"
             onClick={handleExportMarkdown}
             title="导出为 .md 文件"
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            className="flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            导出
+            <span className="hidden sm:inline">导出</span>
           </button>
         </div>
       </div>

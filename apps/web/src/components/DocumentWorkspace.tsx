@@ -16,6 +16,7 @@ import {
   History,
   Link2,
   Loader2,
+  Menu,
   Plus,
   Star,
   Tag,
@@ -34,6 +35,7 @@ interface DocumentWorkspaceProps {
   docId: string;
   userTimezone: string;
   channels: ChannelSummary[];
+  onOpenMobileMenu: () => void;
   onOpenDoc: (docId: string) => void;
   onTreeMutated: () => void;
   onDocDeleted: (docId: string) => void;
@@ -43,6 +45,7 @@ export function DocumentWorkspace({
   docId,
   userTimezone,
   channels,
+  onOpenMobileMenu,
   onOpenDoc,
   onTreeMutated,
   onDocDeleted,
@@ -242,83 +245,126 @@ export function DocumentWorkspace({
 
   if (loading) {
     return (
-      <div className="flex-1 flex items-center justify-center text-neutral-400 gap-2">
-        <Loader2 className="w-5 h-5 animate-spin" />
-        <span className="text-sm">正在加载文档...</span>
+      <div className="flex-1 flex flex-col h-full">
+        <header className="md:hidden h-12 px-3 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="打开侧边栏菜单"
+            className="p-2 -ml-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+        </header>
+        <div className="flex-1 flex items-center justify-center text-neutral-400 gap-2">
+          <Loader2 className="w-5 h-5 animate-spin" />
+          <span className="text-sm">正在加载文档...</span>
+        </div>
       </div>
     );
   }
 
   if (!doc) {
     return (
-      <div className="flex-1 flex items-center justify-center text-red-500 text-sm">
-        {errorMsg || '文档未找到'}
+      <div className="flex-1 flex flex-col h-full">
+        <header className="md:hidden h-12 px-3 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="打开侧边栏菜单"
+            className="p-2 -ml-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+        </header>
+        <div className="flex-1 flex items-center justify-center text-red-500 text-sm">
+          {errorMsg || '文档未找到'}
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="flex-1 flex flex-col h-screen overflow-hidden">
-      {/* Top Action Bar */}
-      <header className="h-12 px-5 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2 text-xs text-neutral-500 min-w-0">
-          <span className="truncate max-w-xs font-medium text-neutral-700 dark:text-neutral-300">
+    <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
+      {/* Top Action Bar (compact on mobile with integrated drawer menu toggle) */}
+      <header className="h-12 px-3 sm:px-5 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 text-xs text-neutral-500 min-w-0">
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="打开侧边栏菜单"
+            className="md:hidden p-1.5 -ml-1 rounded-lg text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 shrink-0 cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <span className="truncate max-w-[120px] sm:max-w-xs font-medium text-neutral-700 dark:text-neutral-300">
             {icon} {title || '未命名文档'}
           </span>
-          <span className="text-neutral-300 dark:text-neutral-700">·</span>
+          <span className="hidden sm:inline text-neutral-300 dark:text-neutral-700">·</span>
           {saveState === 'saving' && (
-            <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
-              <Loader2 className="w-3 h-3 animate-spin" /> 保存中...
+            <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 shrink-0" title="保存中">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span className="hidden sm:inline">保存中...</span>
             </span>
           )}
-          {saveState === 'dirty' && <span className="text-amber-600">未保存更改</span>}
+          {saveState === 'dirty' && (
+            <span className="text-amber-600 shrink-0" title="有未保存更改">
+              <span className="sm:hidden">●</span>
+              <span className="hidden sm:inline">未保存更改</span>
+            </span>
+          )}
           {(saveState === 'saved' || saveState === 'idle') && (
-            <span className="inline-flex items-center gap-1 text-neutral-400">
-              <CheckCircle2 className="w-3 h-3 text-emerald-500" /> 已同步 v{doc.version}
+            <span className="inline-flex items-center gap-1 text-neutral-400 shrink-0" title={`已同步 v${doc.version}`}>
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+              <span className="hidden sm:inline">已同步 v{doc.version}</span>
             </span>
           )}
           {saveState === 'conflict' && (
             <button
               type="button"
               onClick={() => void loadDoc()}
-              className="inline-flex items-center gap-1 text-red-600 font-medium underline cursor-pointer"
+              className="inline-flex items-center gap-1 text-red-600 font-medium underline shrink-0 cursor-pointer"
             >
-              <AlertTriangle className="w-3.5 h-3.5" /> 检测到其他端更新，点此刷新
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">检测到其他端更新，点此刷新</span>
+              <span className="sm:hidden">冲突刷新</span>
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setRevisionsOpen(true)}
             title="版本历史快照（R2）"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
           >
             <History className="w-3.5 h-3.5 text-neutral-500" />
-            历史
+            <span className="hidden sm:inline">历史</span>
           </button>
 
           <button
             type="button"
             onClick={() => setReminderFormOpen((o) => !o)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            title="文档内联提醒"
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
           >
             <BellPlus className="w-3.5 h-3.5 text-indigo-500" />
-            提醒 {linkedReminders.length > 0 && `(${linkedReminders.length})`}
+            <span className="hidden sm:inline">提醒</span>
+            {linkedReminders.length > 0 && <span>({linkedReminders.length})</span>}
           </button>
 
           <button
             type="button"
             onClick={() => setPublishOpen(true)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
               doc.publish
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
                 : 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90'
             }`}
           >
             <Globe className="w-3.5 h-3.5" />
-            {doc.publish ? '已发布' : '发布'}
+            <span>{doc.publish ? '已发布' : '发布'}</span>
             {doc.publish?.hasUnpublishedChanges && (
               <span className="w-1.5 h-1.5 rounded-full bg-amber-500" title="有未发布更新" />
             )}
@@ -348,7 +394,7 @@ export function DocumentWorkspace({
 
       {/* Main Editor Canvas */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto px-6 sm:px-10 py-10">
+        <div className="max-w-3xl mx-auto px-4 sm:px-8 lg:px-10 py-5 sm:py-10">
           {/* Quick Inline Reminder Drawer */}
           {reminderFormOpen && (
             <div className="mb-6 rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-3">
@@ -474,7 +520,7 @@ export function DocumentWorkspace({
                 scheduleSave({ title: nextTitle, icon, contentMd, tags });
               }}
               placeholder="无标题文档"
-              className="w-full mt-2 text-3xl sm:text-4xl font-bold tracking-tight bg-transparent border-none focus:outline-none placeholder:text-neutral-300 dark:placeholder:text-neutral-700"
+              className="w-full mt-2 text-2xl sm:text-4xl font-bold tracking-tight bg-transparent border-none focus:outline-none placeholder:text-neutral-300 dark:placeholder:text-neutral-700"
             />
 
             {/* Inline Tag Chips */}

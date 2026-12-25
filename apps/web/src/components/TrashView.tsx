@@ -38,8 +38,8 @@ export function TrashView({ onRestored }: TrashViewProps) {
   }
 
   return (
-    <div className="flex-1 h-screen overflow-y-auto">
-      <div className="max-w-3xl mx-auto px-6 py-8">
+    <div className="flex-1 min-w-0 h-full overflow-y-auto">
+      <div className="max-w-3xl mx-auto px-4 sm:px-6 py-5 sm:py-8">
         <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2 mb-6">
           <Trash2 className="w-6 h-6 text-neutral-500" />
           回收站
@@ -56,7 +56,7 @@ export function TrashView({ onRestored }: TrashViewProps) {
             {items.map((item) => (
               <div
                 key={item.id}
-                className="flex items-center justify-between rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3"
               >
                 <div>
                   <div className="font-medium text-sm">
