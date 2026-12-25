@@ -24,6 +24,10 @@ const MIGRATION_0003_SQL = readFileSync(
   resolve(__dirname, '../../../packages/db/migrations/0003_subscriptions.sql'),
   'utf8',
 );
+const MIGRATION_0004_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0004_user_auto_revision.sql'),
+  'utf8',
+);
 
 /**
  * Lightweight D1Database adapter over Node 24's built-in `node:sqlite` (DatabaseSync),
@@ -35,6 +39,7 @@ function createSqliteD1(): D1Database {
   sqlite.exec(INIT_SQL);
   sqlite.exec(MIGRATION_0002_SQL);
   sqlite.exec(MIGRATION_0003_SQL);
+  sqlite.exec(MIGRATION_0004_SQL);
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => ({
     bind(...values: unknown[]) {
@@ -534,7 +539,69 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     const rootLinksJson = (await rootLinksRes.json()) as any;
     expect(rootLinksJson.data.backlinks.some((b: any) => b.id === childDoc.id)).toBe(true);
 
-    // 2. Manual R2 Revision Snapshot -> Edit -> Rollback
+    // 2. Auto-revision defaults to OFF; Manual R2 Snapshot -> Edit -> Rollback -> Delete -> Enable Auto-revision
+    const meBeforeRes = await apiApp.request('http://localhost/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    }, env);
+    expect(((await meBeforeRes.json()) as any).data.autoRevisionEnabled).toBe(false);
+
+    // Editing childDoc while autoRevisionEnabled === false should NOT create an auto snapshot
+    const childEditOff = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({
+          contentMd: `# 部署流程\n\n参考 [[产品研发手册]]（修订），附图如下：\n\n![部署图](docat-asset://${childAsset.id})`,
+          version: childDoc.version,
+        }),
+      },
+      env,
+    );
+    expect(childEditOff.status).toBe(200);
+    const childDocV2 = ((await childEditOff.json()) as any).data;
+    const childRevsOff = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}/revisions`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(((await childRevsOff.json()) as any).data.items.length).toBe(0);
+
+    // Enable autoRevisionEnabled via Settings API, then edit childDoc -> auto snapshot IS captured
+    const enableAutoRes = await apiApp.request(
+      'http://localhost/api/v1/auth/me',
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ autoRevisionEnabled: true }),
+      },
+      env,
+    );
+    expect(enableAutoRes.status).toBe(200);
+    expect(((await enableAutoRes.json()) as any).data.autoRevisionEnabled).toBe(true);
+
+    const childEditOn = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({
+          contentMd: `# 部署流程\n\n参考 [[产品研发手册]]，附图如下：\n\n![部署图](docat-asset://${childAsset.id})`,
+          version: childDocV2.version,
+        }),
+      },
+      env,
+    );
+    expect(childEditOn.status).toBe(200);
+    const childRevsOn = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}/revisions`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const childRevsOnItems = ((await childRevsOn.json()) as any).data.items;
+    expect(childRevsOnItems.length).toBe(1);
+    expect(childRevsOnItems[0].reason).toBe('auto');
+
     const revCreateRes = await apiApp.request(
       `http://localhost/api/v1/documents/${rootDoc.id}/revisions`,
       { method: 'POST', headers: authHeaders },

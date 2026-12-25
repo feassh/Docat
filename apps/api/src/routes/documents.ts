@@ -8,6 +8,7 @@ import {
   nextSyncSeq,
   publishedDocuments,
   upsertDocumentFts,
+  users,
   type DocatDb,
 } from '@docat/db';
 import { compileMarkdown, extractAssetIds } from '@docat/markdown';
@@ -908,22 +909,28 @@ documentRoutes.patch('/:id', async (c) => {
   const nextTitle = input.title ?? existing.title;
   const currentContent = input.contentMd !== undefined ? input.contentMd : prevContent;
 
-  // Time-window auto-revision snapshot before overwriting substantial content edits
+  // Time-window auto-revision snapshot (opt-in via user settings, default OFF)
   if (input.contentMd !== undefined && input.contentMd !== prevContent && prevContent.trim().length > 0) {
-    const latestRev = await db.query.documentRevisions.findFirst({
-      where: eq(documentRevisions.documentId, docId),
-      orderBy: [desc(documentRevisions.createdAt)],
+    const authorRow = await db.query.users.findFirst({
+      columns: { autoRevisionEnabled: true },
+      where: eq(users.id, userId),
     });
-    if (!latestRev || now - latestRev.createdAt >= AUTO_REVISION_WINDOW_MS) {
-      await captureRevision(c.env, db, {
-        workspaceId,
-        documentId: docId,
-        version: existing.version,
-        title: existing.title,
-        contentMd: prevContent,
-        reason: 'auto',
-        userId,
+    if (authorRow?.autoRevisionEnabled) {
+      const latestRev = await db.query.documentRevisions.findFirst({
+        where: eq(documentRevisions.documentId, docId),
+        orderBy: [desc(documentRevisions.createdAt)],
       });
+      if (!latestRev || now - latestRev.createdAt >= AUTO_REVISION_WINDOW_MS) {
+        await captureRevision(c.env, db, {
+          workspaceId,
+          documentId: docId,
+          version: existing.version,
+          title: existing.title,
+          contentMd: prevContent,
+          reason: 'auto',
+          userId,
+        });
+      }
     }
   }
 

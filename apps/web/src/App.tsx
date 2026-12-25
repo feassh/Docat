@@ -314,9 +314,11 @@ export function App() {
             <DocumentWorkspace
               docId={activeDocId}
               userTimezone={user.timezone}
+              autoRevisionEnabled={user.autoRevisionEnabled}
               channels={channels}
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
               onOpenDoc={handleOpenDoc}
+              onOpenSettings={() => openSettings('general')}
               onTreeMutated={() => void loadWorkspaceData()}
               onDocDeleted={async (deletedId) => {
                 const [res, tagRes] = await Promise.all([api.getTree(), api.getTags()]);

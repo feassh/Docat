@@ -6,6 +6,8 @@ import { api, ApiClientError } from '../lib/api';
 interface RevisionHistoryDrawerProps {
   docId: string;
   docTitle: string;
+  autoRevisionEnabled?: boolean;
+  onOpenSettings?: () => void;
   onClose: () => void;
   onRestored: (restoredDoc: DocumentDetail) => void;
 }
@@ -20,6 +22,8 @@ const REASON_LABELS: Record<DocumentRevisionItem['reason'], string> = {
 export function RevisionHistoryDrawer({
   docId,
   docTitle,
+  autoRevisionEnabled = false,
+  onOpenSettings,
   onClose,
   onRestored,
 }: RevisionHistoryDrawerProps) {
@@ -138,6 +142,15 @@ export function RevisionHistoryDrawer({
           <div className="flex items-center gap-2 font-semibold text-sm min-w-0">
             <History className="w-4 h-4 text-indigo-500 shrink-0" />
             <span className="truncate">版本历史快照（R2 存储）· {docTitle}</span>
+            <span
+              className={`hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                autoRevisionEnabled
+                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : 'bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400'
+              }`}
+            >
+              自动快照：{autoRevisionEnabled ? '已开启' : '已关闭'}
+            </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -172,8 +185,24 @@ export function RevisionHistoryDrawer({
             {loading ? (
               <div className="py-10 text-center text-xs text-neutral-400">加载快照列表...</div>
             ) : items.length === 0 ? (
-              <div className="py-10 text-center text-xs text-neutral-400 px-3">
-                暂无历史快照。点击右上角「保存当前快照」，或编辑满 10 分钟后会自动生成快照。
+              <div className="py-10 text-center text-xs text-neutral-400 px-3 space-y-2">
+                <p>
+                  {autoRevisionEnabled
+                    ? '暂无历史快照。点击右上角「保存当前快照」，或编辑满 10 分钟后会自动生成快照。'
+                    : '暂无历史快照。点击右上角「保存当前快照」手动创建备份（每 10 分钟自动快照当前已关闭）。'}
+                </p>
+                {!autoRevisionEnabled && onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings();
+                    }}
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium cursor-pointer"
+                  >
+                    前往设置开启自动快照 →
+                  </button>
+                )}
               </div>
             ) : (
               items.map((rev) => {

@@ -95,6 +95,7 @@ export const api = {
     displayName?: string;
     timezone?: string;
     quietHours?: { enabled: boolean; start: string; end: string; behavior: 'defer' | 'mute' } | null;
+    autoRevisionEnabled?: boolean;
   }) => request<UserProfile>('/api/v1/auth/me', { method: 'PATCH', body: JSON.stringify(body) }),
   register: (body: {
     email: string;

@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   Github,
+  History,
   Link2,
   MoonStar,
   RefreshCw,
@@ -71,6 +72,7 @@ export function SettingsView({
   const [qhBehavior, setQhBehavior] = useState<'defer' | 'mute'>(
     user.quietHours?.behavior ?? 'defer',
   );
+  const [autoRevisionEnabled, setAutoRevisionEnabled] = useState(user.autoRevisionEnabled);
   const [saving, setSaving] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [unbinding, setUnbinding] = useState(false);
@@ -90,6 +92,7 @@ export function SettingsView({
     setQhStart(user.quietHours?.start ?? '23:00');
     setQhEnd(user.quietHours?.end ?? '08:00');
     setQhBehavior(user.quietHours?.behavior ?? 'defer');
+    setAutoRevisionEnabled(user.autoRevisionEnabled);
   }, [user]);
 
   useEffect(() => {
@@ -129,6 +132,7 @@ export function SettingsView({
           end: qhEnd,
           behavior: qhBehavior,
         },
+        autoRevisionEnabled,
       });
       onUpdated(updated);
       setMsg({ ok: true, text: '个人设置已保存' });
@@ -442,10 +446,10 @@ export function SettingsView({
                 onSubmit={handleSave}
                 className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden"
               >
-                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800">
-                  <div className="text-sm font-semibold">基础信息与推送免打扰</div>
+                    <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800">
+                  <div className="text-sm font-semibold">基础信息与偏好设置</div>
                   <p className="text-xs text-neutral-500 mt-0.5">
-                    时区与免打扰设置将应用于所有日程提醒及订阅续费推送。
+                    管理显示名称、默认时区、推送免打扰时段与文档历史快照策略。
                   </p>
                 </div>
 
@@ -534,6 +538,38 @@ export function SettingsView({
                         </div>
                       </div>
                     )}
+                  </div>
+
+                  {/* Auto-Revision Snapshot Toggle */}
+                  <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/50 p-4">
+                    <label className="flex items-start justify-between gap-3 cursor-pointer">
+                      <div className="flex items-start gap-2.5">
+                        <History className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+                        <div>
+                          <div className="text-sm font-medium flex flex-wrap items-center gap-2">
+                            <span>自动保存版本历史快照</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                autoRevisionEnabled
+                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-neutral-200/80 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400'
+                              }`}
+                            >
+                              {autoRevisionEnabled ? '已开启' : '默认关闭'}
+                            </span>
+                          </div>
+                          <div className="text-xs text-neutral-500 mt-0.5">
+                            开启后，编辑文档满 10 分钟保存时会自动在 R2 生成一份历史快照；关闭时仍可随时在文档「历史」中手动保存快照。
+                          </div>
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={autoRevisionEnabled}
+                        onChange={(e) => setAutoRevisionEnabled(e.target.checked)}
+                        className="mt-1 h-4 w-4 shrink-0 accent-emerald-600 cursor-pointer"
+                      />
+                    </label>
                   </div>
                 </div>
 

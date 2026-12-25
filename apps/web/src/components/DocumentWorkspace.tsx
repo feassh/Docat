@@ -33,9 +33,11 @@ import { RevisionHistoryDrawer } from './RevisionHistoryDrawer';
 interface DocumentWorkspaceProps {
   docId: string;
   userTimezone: string;
+  autoRevisionEnabled: boolean;
   channels: ChannelSummary[];
   onOpenMobileMenu: () => void;
   onOpenDoc: (docId: string) => void;
+  onOpenSettings: () => void;
   onTreeMutated: () => void;
   onDocDeleted: (docId: string) => void;
 }
@@ -43,9 +45,11 @@ interface DocumentWorkspaceProps {
 export function DocumentWorkspace({
   docId,
   userTimezone,
+  autoRevisionEnabled,
   channels,
   onOpenMobileMenu,
   onOpenDoc,
+  onOpenSettings,
   onTreeMutated,
   onDocDeleted,
 }: DocumentWorkspaceProps) {
@@ -660,6 +664,8 @@ export function DocumentWorkspace({
         <RevisionHistoryDrawer
           docId={doc.id}
           docTitle={title}
+          autoRevisionEnabled={autoRevisionEnabled}
+          onOpenSettings={onOpenSettings}
           onClose={() => setRevisionsOpen(false)}
           onRestored={(restored) => {
             setDoc(restored);

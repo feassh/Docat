@@ -18,6 +18,7 @@ export const users = sqliteTable('users', {
   role: text('role').notNull().default('user'), // 'admin' | 'user'
   timezone: text('timezone').notNull().default('Asia/Shanghai'),
   quietHoursJson: text('quiet_hours_json'),
+  autoRevisionEnabled: integer('auto_revision_enabled').notNull().default(0),
   calendarFeedToken: text('calendar_feed_token').unique(),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),

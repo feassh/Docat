@@ -94,6 +94,7 @@ export const updateProfileSchema = z.object({
   displayName: z.string().min(1).max(64).trim().optional(),
   timezone: timeZoneSchema.optional(),
   quietHours: quietHoursSchema.nullable().optional(),
+  autoRevisionEnabled: z.boolean().optional(),
 });
 
 export const createInviteSchema = z.object({
@@ -148,6 +149,7 @@ export interface UserProfile {
   githubEnabled: boolean;
   timezone: string;
   quietHours: z.infer<typeof quietHoursSchema> | null;
+  autoRevisionEnabled: boolean;
   calendarFeedToken: string | null;
   calendarFeedUrl: string | null;
   workspaceId: string;

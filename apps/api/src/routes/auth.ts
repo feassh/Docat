@@ -162,6 +162,7 @@ async function buildUserProfile(
     githubEnabled: isGithubConfigured(c.env),
     timezone: userRow.timezone,
     quietHours: userRow.quietHoursJson ? JSON.parse(userRow.quietHoursJson) : null,
+    autoRevisionEnabled: Boolean(userRow.autoRevisionEnabled),
     calendarFeedToken: token,
     calendarFeedUrl: token ? `${origin}/api/v1/calendar/${token}.ics` : null,
     workspaceId: workspace.id,
@@ -681,6 +682,9 @@ authRoutes.patch('/me', requireAuth, async (c) => {
   if (input.timezone !== undefined) patch.timezone = input.timezone;
   if (input.quietHours !== undefined) {
     patch.quietHoursJson = input.quietHours ? JSON.stringify(input.quietHours) : null;
+  }
+  if (input.autoRevisionEnabled !== undefined) {
+    patch.autoRevisionEnabled = input.autoRevisionEnabled ? 1 : 0;
   }
 
   await db.update(users).set(patch).where(eq(users.id, userId));
