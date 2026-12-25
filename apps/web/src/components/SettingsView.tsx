@@ -19,10 +19,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { api, ApiClientError } from '../lib/api';
+import type { SettingsSection } from '../lib/route';
 import { AdminInvitesView } from './AdminInvitesView';
 import { ChannelsView } from './ChannelsView';
 
-export type SettingsSection = 'general' | 'channels' | 'data' | 'invites';
+export type { SettingsSection };
 
 interface SettingsViewProps {
   user: UserProfile;
@@ -96,6 +97,7 @@ export function SettingsView({
     if (params.get('githubBound') === '1') {
       setMsg({ ok: true, text: 'GitHub 账号绑定成功！下次可直接在登录页使用 GitHub 快捷登录。' });
       params.delete('githubBound');
+      params.delete('tab');
       window.history.replaceState(
         {},
         '',
@@ -104,6 +106,7 @@ export function SettingsView({
     } else if (params.get('authError') === 'github_already_bound') {
       setMsg({ ok: false, text: '该 GitHub 账号已被其他 Docat 用户绑定，无法重复绑定。' });
       params.delete('authError');
+      params.delete('tab');
       window.history.replaceState(
         {},
         '',

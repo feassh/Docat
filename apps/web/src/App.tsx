@@ -3,15 +3,29 @@ import { FilePlus2, Loader2, Menu, Search } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen';
 import { DocumentWorkspace } from './components/DocumentWorkspace';
+import { HomeView } from './components/HomeView';
 import { RemindersView } from './components/RemindersView';
 import { SearchModal } from './components/SearchModal';
-import { SettingsView, type SettingsSection } from './components/SettingsView';
-import { Sidebar, type ActiveTab } from './components/Sidebar';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
 import { SubscriptionsView } from './components/SubscriptionsView';
 import { TrashView } from './components/TrashView';
 import { api } from './lib/api';
+import {
+  HOME_ROUTE,
+  loadLastRoute,
+  parseUrlRoute,
+  resolveInitialRoute,
+  saveLastRoute,
+  syncBrowserUrl,
+  validateRoute,
+  type ActiveTab,
+  type AppRoute,
+  type SettingsSection,
+} from './lib/route';
 
 const TAB_TITLES: Record<ActiveTab, string> = {
+  home: '总览主页',
   doc: '文档',
   reminders: '日程提醒',
   subscriptions: '订阅记录',
@@ -25,16 +39,45 @@ export function App() {
   const [tree, setTree] = useState<DocumentTreeNode[]>([]);
   const [tags, setTags] = useState<TagSummary[]>([]);
   const [channels, setChannels] = useState<ChannelSummary[]>([]);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('doc');
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [route, setRoute] = useState<AppRoute>(HOME_ROUTE);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
   const [searchInitialTag, setSearchInitialTag] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(() => {
     const saved = localStorage.getItem('docat_theme');
     return saved === 'dark';
   });
+
+  const activeTab = route.tab;
+  const activeDocId = route.docId;
+  const settingsSection = route.settingsSection;
+
+  const navigate = useCallback(
+    (
+      next: AppRoute,
+      mode: 'push' | 'replace' = 'push',
+      opts?: { preserveSearch?: boolean; preserveHash?: boolean; userOverride?: UserProfile | null },
+    ) => {
+      const targetUser = opts?.userOverride !== undefined ? opts.userOverride : user;
+      const sanitized: AppRoute =
+        next.tab === 'settings' && next.settingsSection === 'invites' && targetUser?.role !== 'admin'
+          ? { tab: 'settings', docId: null, settingsSection: 'general' }
+          : next.tab === 'doc' && !next.docId
+            ? HOME_ROUTE
+            : next;
+
+      setRoute(sanitized);
+      syncBrowserUrl(sanitized, mode, {
+        preserveSearch: opts?.preserveSearch,
+        preserveHash: opts?.preserveHash,
+      });
+      if (targetUser) {
+        saveLastRoute(targetUser.id, sanitized);
+      }
+    },
+    [user],
+  );
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -46,6 +89,7 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (user) {
+          setSearchInitialQuery('');
           setSearchInitialTag('');
           setSearchOpen((o) => !o);
         }
@@ -57,71 +101,24 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [user]);
 
-  const loadWorkspaceData = useCallback(
-    async (keepActive = true) => {
-      const [treeRes, chRes, tagRes] = await Promise.all([
-        api.getTree(),
-        api.getChannels(),
-        api.getTags(),
-      ]);
-      setTree(treeRes.items);
-      setChannels(chRes.items);
-      setTags(tagRes.items);
-      if (!keepActive || !activeDocId) {
-        const firstId = treeRes.items[0]?.id ?? null;
-        setActiveDocId((curr) => curr ?? firstId);
-      }
-    },
-    [activeDocId],
-  );
-
+  // Support browser Back / Forward buttons cleanly
   useEffect(() => {
-    api
-      .me()
-      .then(async (profile) => {
-        setUser(profile);
-        const [treeRes, chRes, tagRes] = await Promise.all([
-          api.getTree(),
-          api.getChannels(),
-          api.getTags(),
-        ]);
-        setTree(treeRes.items);
-        setChannels(chRes.items);
-        setTags(tagRes.items);
+    if (!user) return;
+    const onPopState = () => {
+      const docIds = new Set(tree.map((d) => d.id));
+      const parsed = parseUrlRoute(window.location.pathname, window.location.search);
+      const validated = validateRoute(parsed.route, { role: user.role, docIds }) ?? HOME_ROUTE;
+      setRoute(validated);
+      saveLastRoute(user.id, validated);
+      if (validated.tab === 'home' && window.location.pathname !== '/') {
+        syncBrowserUrl(HOME_ROUTE, 'replace');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [user, tree]);
 
-        const m = /^\/docs\/([0-9a-f-]{36})/i.exec(window.location.pathname);
-        if (m && m[1] && treeRes.items.some((d) => d.id === m[1])) {
-          setActiveDocId(m[1]);
-        } else {
-          setActiveDocId(treeRes.items[0]?.id ?? null);
-        }
-
-        const params = new URLSearchParams(window.location.search);
-        const tabParam = params.get('tab');
-        const sectionParam = params.get('section');
-        if (tabParam === 'settings' || tabParam === 'channels' || tabParam === 'admin') {
-          setActiveTab('settings');
-          if (params.get('githubBound') === '1' || params.get('authError')) {
-            setSettingsSection('general');
-          } else if (tabParam === 'channels' || sectionParam === 'channels') {
-            setSettingsSection('channels');
-          } else if ((tabParam === 'admin' || sectionParam === 'invites') && profile.role === 'admin') {
-            setSettingsSection('invites');
-          } else if (sectionParam === 'data') {
-            setSettingsSection('data');
-          } else {
-            setSettingsSection('general');
-          }
-        }
-      })
-      .catch(() => {
-        setUser(null);
-      })
-      .finally(() => setBooting(false));
-  }, []);
-
-  async function handleAuthenticated(profile: UserProfile) {
-    setUser(profile);
+  const loadWorkspaceData = useCallback(async () => {
     const [treeRes, chRes, tagRes] = await Promise.all([
       api.getTree(),
       api.getChannels(),
@@ -130,16 +127,90 @@ export function App() {
     setTree(treeRes.items);
     setChannels(chRes.items);
     setTags(tagRes.items);
-    setActiveDocId(treeRes.items[0]?.id ?? null);
-    setActiveTab('doc');
+    return treeRes.items;
+  }, []);
+
+  const hydrateSession = useCallback(async (profile: UserProfile) => {
+    const [treeRes, chRes, tagRes] = await Promise.all([
+      api.getTree(),
+      api.getChannels(),
+      api.getTags(),
+    ]);
+    const docIds = new Set(treeRes.items.map((d) => d.id));
+    const savedRoute = loadLastRoute(profile.id);
+    const { route: initialRoute, preserveSearch } = resolveInitialRoute({
+      pathname: window.location.pathname,
+      search: window.location.search,
+      role: profile.role,
+      docIds,
+      savedRoute,
+    });
+
+    setUser(profile);
+    setTree(treeRes.items);
+    setChannels(chRes.items);
+    setTags(tagRes.items);
+    setRoute(initialRoute);
+    saveLastRoute(profile.id, initialRoute);
+    syncBrowserUrl(initialRoute, 'replace', {
+      preserveSearch,
+      preserveHash: true,
+    });
+  }, []);
+
+  useEffect(() => {
+    api
+      .me()
+      .then((profile) => hydrateSession(profile))
+      .catch(() => {
+        setUser(null);
+      })
+      .finally(() => setBooting(false));
+  }, [hydrateSession]);
+
+  async function handleAuthenticated(profile: UserProfile) {
+    await hydrateSession(profile);
+  }
+
+  function handleSelectTab(tab: ActiveTab) {
+    setMobileMenuOpen(false);
+    if (tab === 'doc') {
+      if (activeDocId && tree.some((d) => d.id === activeDocId)) {
+        navigate({ tab: 'doc', docId: activeDocId, settingsSection: 'general' });
+      } else {
+        navigate(HOME_ROUTE);
+      }
+      return;
+    }
+    if (tab === 'settings') {
+      navigate({ tab: 'settings', docId: null, settingsSection });
+      return;
+    }
+    navigate({ tab, docId: null, settingsSection: 'general' });
+  }
+
+  function handleOpenDoc(docId: string) {
+    setMobileMenuOpen(false);
+    navigate({ tab: 'doc', docId, settingsSection: 'general' });
+  }
+
+  function openSettings(section: SettingsSection = 'general') {
+    setMobileMenuOpen(false);
+    navigate({ tab: 'settings', docId: null, settingsSection: section });
+  }
+
+  function openSearch(opts?: { query?: string; tag?: string }) {
+    setSearchInitialQuery(opts?.query ?? '');
+    setSearchInitialTag(opts?.tag ?? '');
+    setSearchOpen(true);
+    setMobileMenuOpen(false);
   }
 
   async function handleCreateDoc(parentId: string | null) {
     const created = await api.createDocument({ parentId, title: '未命名文档' });
-    await loadWorkspaceData(true);
-    setActiveDocId(created.id);
-    setActiveTab('doc');
+    await loadWorkspaceData();
     setMobileMenuOpen(false);
+    navigate({ tab: 'doc', docId: created.id, settingsSection: 'general' });
   }
 
   async function handleMoveDoc(
@@ -147,7 +218,7 @@ export function App() {
     target: { parentId: string | null; prevSiblingId?: string | null; nextSiblingId?: string | null },
   ) {
     await api.moveDocument(docId, target);
-    await loadWorkspaceData(true);
+    await loadWorkspaceData();
   }
 
   async function handleLogout() {
@@ -156,14 +227,8 @@ export function App() {
     setTree([]);
     setTags([]);
     setChannels([]);
-    setActiveDocId(null);
-    setSettingsSection('general');
-    setMobileMenuOpen(false);
-  }
-
-  function openSettings(section: SettingsSection = 'general') {
-    setSettingsSection(section === 'invites' && user?.role !== 'admin' ? 'general' : section);
-    setActiveTab('settings');
+    setRoute(HOME_ROUTE);
+    syncBrowserUrl(HOME_ROUTE, 'replace');
     setMobileMenuOpen(false);
   }
 
@@ -194,27 +259,12 @@ export function App() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          setMobileMenuOpen(false);
-        }}
-        onSelectDoc={(id) => {
-          setActiveDocId(id);
-          setActiveTab('doc');
-          setMobileMenuOpen(false);
-        }}
-        onSelectTag={(tag) => {
-          setSearchInitialTag(tag);
-          setSearchOpen(true);
-          setMobileMenuOpen(false);
-        }}
+        onSelectTab={handleSelectTab}
+        onSelectDoc={handleOpenDoc}
+        onSelectTag={(tag) => openSearch({ tag })}
         onCreateDoc={(pid) => void handleCreateDoc(pid)}
         onMoveDoc={(id, t) => void handleMoveDoc(id, t)}
-        onOpenSearch={() => {
-          setSearchInitialTag('');
-          setSearchOpen(true);
-          setMobileMenuOpen(false);
-        }}
+        onOpenSearch={() => openSearch()}
         onLogout={() => void handleLogout()}
       />
 
@@ -235,16 +285,28 @@ export function App() {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setSearchInitialTag('');
-                setSearchOpen(true);
-              }}
+              onClick={() => openSearch()}
               aria-label="搜索文档"
               className="p-2 rounded-lg text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
             >
               <Search className="w-4 h-4" />
             </button>
           </header>
+        )}
+
+        {activeTab === 'home' && (
+          <HomeView
+            user={user}
+            tree={tree}
+            tags={tags}
+            channels={channels}
+            onOpenDoc={handleOpenDoc}
+            onCreateDoc={() => void handleCreateDoc(null)}
+            onOpenSearch={(q) => openSearch({ query: q })}
+            onSelectTag={(tag) => openSearch({ tag })}
+            onNavigateTab={(tab) => handleSelectTab(tab)}
+            onOpenChannelSettings={() => openSettings('channels')}
+          />
         )}
 
         {activeTab === 'doc' &&
@@ -254,17 +316,14 @@ export function App() {
               userTimezone={user.timezone}
               channels={channels}
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
-              onOpenDoc={(id) => {
-                setActiveDocId(id);
-                setActiveTab('doc');
-              }}
-              onTreeMutated={() => void loadWorkspaceData(true)}
+              onOpenDoc={handleOpenDoc}
+              onTreeMutated={() => void loadWorkspaceData()}
               onDocDeleted={async (deletedId) => {
                 const [res, tagRes] = await Promise.all([api.getTree(), api.getTags()]);
                 setTree(res.items);
                 setTags(tagRes.items);
                 if (activeDocId === deletedId) {
-                  setActiveDocId(res.items[0]?.id ?? null);
+                  navigate(HOME_ROUTE, 'replace');
                 }
               }}
             />
@@ -288,10 +347,7 @@ export function App() {
             user={user}
             docs={tree}
             channels={channels}
-            onOpenDoc={(id) => {
-              setActiveDocId(id);
-              setActiveTab('doc');
-            }}
+            onOpenDoc={handleOpenDoc}
             onOpenChannelSettings={() => openSettings('channels')}
           />
         )}
@@ -301,10 +357,7 @@ export function App() {
             user={user}
             docs={tree}
             channels={channels}
-            onOpenDoc={(id) => {
-              setActiveDocId(id);
-              setActiveTab('doc');
-            }}
+            onOpenDoc={handleOpenDoc}
             onOpenChannelSettings={() => openSettings('channels')}
           />
         )}
@@ -314,18 +367,17 @@ export function App() {
             user={user}
             channels={channels}
             activeSection={settingsSection}
-            onSelectSection={setSettingsSection}
+            onSelectSection={(sec) => navigate({ tab: 'settings', docId: null, settingsSection: sec })}
             onUpdated={(u) => setUser(u)}
-            onChannelsChanged={() => void loadWorkspaceData(true)}
+            onChannelsChanged={() => void loadWorkspaceData()}
           />
         )}
 
         {activeTab === 'trash' && (
           <TrashView
             onRestored={async (docId) => {
-              await loadWorkspaceData(true);
-              setActiveDocId(docId);
-              setActiveTab('doc');
+              await loadWorkspaceData();
+              navigate({ tab: 'doc', docId, settingsSection: 'general' });
             }}
           />
         )}
@@ -333,13 +385,11 @@ export function App() {
 
       {searchOpen && (
         <SearchModal
+          initialQuery={searchInitialQuery}
           initialTag={searchInitialTag}
           tags={tags}
           onClose={() => setSearchOpen(false)}
-          onSelectDoc={(id) => {
-            setActiveDocId(id);
-            setActiveTab('doc');
-          }}
+          onSelectDoc={handleOpenDoc}
         />
       )}
     </div>

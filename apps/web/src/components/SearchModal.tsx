@@ -4,14 +4,21 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 
 interface SearchModalProps {
+  initialQuery?: string;
   initialTag?: string;
   tags: TagSummary[];
   onClose: () => void;
   onSelectDoc: (docId: string) => void;
 }
 
-export function SearchModal({ initialTag = '', tags, onClose, onSelectDoc }: SearchModalProps) {
-  const [query, setQuery] = useState('');
+export function SearchModal({
+  initialQuery = '',
+  initialTag = '',
+  tags,
+  onClose,
+  onSelectDoc,
+}: SearchModalProps) {
+  const [query, setQuery] = useState(initialQuery);
   const [selectedTag, setSelectedTag] = useState(initialTag);
   const [results, setResults] = useState<
     Array<{

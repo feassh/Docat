@@ -6,6 +6,7 @@ import {
   CreditCard,
   FilePlus2,
   Globe,
+  Home,
   LogOut,
   Moon,
   Plus,
@@ -18,8 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState, type DragEvent } from 'react';
+import type { ActiveTab } from '../lib/route';
 
-export type ActiveTab = 'doc' | 'reminders' | 'subscriptions' | 'settings' | 'trash';
+export type { ActiveTab };
 
 interface SidebarProps {
   user: UserProfile;
@@ -218,13 +220,18 @@ export function Sidebar({
       >
         {/* Workspace Header */}
         <div className="px-3.5 py-3 flex items-center justify-between border-b border-neutral-200/70 dark:border-neutral-800">
-          <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => onSelectTab('home')}
+            title="回到总览主页"
+            className="flex items-center gap-2 min-w-0 text-left hover:opacity-80 transition cursor-pointer"
+          >
             <span className="text-lg">🐱</span>
             <div className="min-w-0">
               <div className="text-sm font-semibold truncate">{user.workspaceName}</div>
               <div className="text-[11px] text-neutral-500 truncate">{user.email ?? user.displayName}</div>
             </div>
-          </div>
+          </button>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -247,6 +254,19 @@ export function Sidebar({
 
       {/* Quick Actions */}
       <div className="p-2 space-y-0.5">
+        <button
+          type="button"
+          onClick={() => onSelectTab('home')}
+          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm cursor-pointer ${
+            activeTab === 'home'
+              ? 'bg-neutral-200/80 dark:bg-neutral-800 font-medium'
+              : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Home className="w-4 h-4 text-sky-500" />
+          总览主页
+        </button>
+
         <button
           type="button"
           onClick={onOpenSearch}
