@@ -535,8 +535,10 @@ export const registerDeviceSchema = z.object({
 });
 
 export interface NotifyQueueMessage {
+  source?: 'reminder' | 'subscription';
   deliveryId: string;
   reminderId: string;
+  subscriptionId?: string;
   channelId: string;
   userId: string;
   scheduledAt: number;
@@ -554,4 +556,117 @@ export interface NotifyQueueMessage {
       deepLink: string;
     };
   };
+}
+
+// ==================== Subscription Tracker (Wallos-inspired) ====================
+
+export const billingCycleSchema = z.enum(['daily', 'weekly', 'monthly', 'yearly']);
+export const subscriptionStatusSchema = z.enum(['active', 'paused', 'cancelled']);
+
+export const createSubscriptionSchema = z.object({
+  id: z.string().uuid().optional(),
+  documentId: z.string().uuid().nullable().optional(),
+  name: z.string().min(1, '请输入订阅名称').max(120).trim(),
+  icon: z.string().max(16).nullable().optional(),
+  url: z.string().url('请输入有效的网址').max(500).nullable().optional().or(z.literal('')),
+  notes: z.string().max(2000).nullable().optional(),
+  price: z.number().min(0, '金额不能为负数').max(1_000_000),
+  currency: z.string().min(3).max(8).toUpperCase().default('CNY'),
+  billingCycle: billingCycleSchema.default('monthly'),
+  billingInterval: z.number().int().min(1).max(365).default(1),
+  startDate: z.number().int().positive(),
+  nextBillingAt: z.number().int().positive().optional(),
+  autoRenew: z.boolean().default(true),
+  category: z.string().max(64).trim().default('未分类'),
+  paymentMethod: z.string().max(64).trim().nullable().optional(),
+  status: subscriptionStatusSchema.default('active'),
+  notifyEnabled: z.boolean().default(true),
+  notifyDaysBefore: z.number().int().min(0).max(60).default(3),
+  notifyHour: z.number().int().min(0).max(23).default(9),
+  timezone: timeZoneSchema.default('Asia/Shanghai'),
+  channelIds: z.array(z.string().uuid()).optional(),
+});
+
+export const updateSubscriptionSchema = z.object({
+  documentId: z.string().uuid().nullable().optional(),
+  name: z.string().min(1).max(120).trim().optional(),
+  icon: z.string().max(16).nullable().optional(),
+  url: z.string().url('请输入有效的网址').max(500).nullable().optional().or(z.literal('')),
+  notes: z.string().max(2000).nullable().optional(),
+  price: z.number().min(0).max(1_000_000).optional(),
+  currency: z.string().min(3).max(8).toUpperCase().optional(),
+  billingCycle: billingCycleSchema.optional(),
+  billingInterval: z.number().int().min(1).max(365).optional(),
+  startDate: z.number().int().positive().optional(),
+  nextBillingAt: z.number().int().positive().optional(),
+  autoRenew: z.boolean().optional(),
+  category: z.string().max(64).trim().optional(),
+  paymentMethod: z.string().max(64).trim().nullable().optional(),
+  status: subscriptionStatusSchema.optional(),
+  notifyEnabled: z.boolean().optional(),
+  notifyDaysBefore: z.number().int().min(0).max(60).optional(),
+  notifyHour: z.number().int().min(0).max(23).optional(),
+  timezone: timeZoneSchema.optional(),
+  channelIds: z.array(z.string().uuid()).optional(),
+});
+
+export interface SubscriptionItem {
+  id: string;
+  workspaceId: string;
+  documentId: string | null;
+  documentTitle?: string | null;
+  name: string;
+  icon: string | null;
+  url: string | null;
+  notes: string | null;
+  price: number;
+  currency: string;
+  billingCycle: 'daily' | 'weekly' | 'monthly' | 'yearly';
+  billingInterval: number;
+  startDate: number;
+  nextBillingAt: number;
+  autoRenew: boolean;
+  category: string;
+  paymentMethod: string | null;
+  status: 'active' | 'paused' | 'cancelled';
+  notifyEnabled: boolean;
+  notifyDaysBefore: number;
+  notifyHour: number;
+  timezone: string;
+  nextNotifyAt: number | null;
+  lastNotifiedAt: number | null;
+  channelIds: string[];
+  monthlyCostConverted: number;
+  daysUntilRenewal: number;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SubscriptionAnalytics {
+  displayCurrency: string;
+  activeCount: number;
+  pausedCount: number;
+  cancelledCount: number;
+  monthlyTotal: number;
+  yearlyTotal: number;
+  upcoming7DaysCount: number;
+  upcoming30DaysTotal: number;
+  byCategory: Array<{ category: string; count: number; monthlyTotal: number }>;
+  byCurrency: Array<{ currency: string; count: number; monthlyTotal: number }>;
+}
+
+export interface SubscriptionDeliveryLogItem {
+  id: string;
+  subscriptionId: string;
+  channelId: string;
+  channelName?: string;
+  channelType?: ChannelType;
+  scheduledAt: number;
+  status: 'queued' | 'sent' | 'failed' | 'deferred';
+  attemptCount: number;
+  responseCode: number | null;
+  errorMessage: string | null;
+  sentAt: number | null;
+  createdAt: number;
 }

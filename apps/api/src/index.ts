@@ -4,6 +4,7 @@ import { cors } from 'hono/cors';
 import type { AppEnv, Env } from './env.js';
 import { handleNotifyQueue } from './jobs/consumer.js';
 import { runScheduledReminders } from './jobs/scheduler.js';
+import { runScheduledSubscriptions } from './jobs/subscription-scheduler.js';
 import { fail, handleAppError, ok } from './lib/response.js';
 import { adminRoutes } from './routes/admin.js';
 import { assetRoutes } from './routes/assets.js';
@@ -14,6 +15,7 @@ import { documentRoutes } from './routes/documents.js';
 import { publishRoutes } from './routes/publish.js';
 import { reminderRoutes } from './routes/reminders.js';
 import { searchRoutes } from './routes/search.js';
+import { subscriptionRoutes } from './routes/subscriptions.js';
 import { deviceRoutes, syncRoutes } from './routes/sync.js';
 
 export function createApiApp() {
@@ -66,6 +68,7 @@ export function createApiApp() {
   app.route('/api/v1/search', searchRoutes);
   app.route('/api/v1/channels', channelRoutes);
   app.route('/api/v1/reminders', reminderRoutes);
+  app.route('/api/v1/subscriptions', subscriptionRoutes);
   app.route('/api/v1/calendar', calendarRoutes);
   app.route('/api/v1/sync', syncRoutes);
   app.route('/api/v1/devices', deviceRoutes);
@@ -80,9 +83,11 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
-      runScheduledReminders(env).then((summary) => {
-        console.info('[Docat Cron]', JSON.stringify(summary));
-      }),
+      Promise.all([runScheduledReminders(env), runScheduledSubscriptions(env)]).then(
+        ([remSummary, subSummary]) => {
+          console.info('[Docat Cron]', JSON.stringify({ reminders: remSummary, subscriptions: subSummary }));
+        },
+      ),
     );
   },
 

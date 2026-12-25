@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  advanceBillingDateUtc,
   computeNextTriggerAt,
+  computeSubscriptionNotifyAt,
+  convertCurrency,
   crc32,
   createZipArchive,
   generateId,
   generateKeyBetween,
   isWithinQuietHours,
   nextQuietHoursEndUtc,
+  normalizeToMonthlyPrice,
   parseRRule,
 } from '../src/index.js';
 
@@ -108,5 +112,30 @@ describe('@docat/shared', () => {
     // End of Central Directory magic PK\x05\x06 at tail
     expect(dv.getUint32(zip.byteLength - 22, true)).toBe(0x06054b50);
     expect(dv.getUint16(zip.byteLength - 12, true)).toBe(2); // 2 entries
+  });
+
+  it('calculates subscription billing cycles, month-end clamping, FX conversion, and renewal notify timestamps', () => {
+    expect(normalizeToMonthlyPrice(120, 'yearly', 1)).toBeCloseTo(10, 5);
+    expect(normalizeToMonthlyPrice(90, 'monthly', 3)).toBeCloseTo(30, 5);
+    expect(convertCurrency(10, 'USD', 'CNY')).toBeCloseTo(72, 2);
+
+    // Jan 31 + 1 month in Asia/Shanghai -> Feb 28 (non-leap year 2026)
+    const jan31Noon = Date.UTC(2026, 0, 31, 4, 0, 0); // 12:00 Shanghai
+    const feb28Noon = advanceBillingDateUtc({
+      anchorUtcMs: jan31Noon,
+      cycle: 'monthly',
+      interval: 1,
+      timezone: 'Asia/Shanghai',
+    });
+    expect(feb28Noon).toBe(Date.UTC(2026, 1, 28, 4, 0, 0));
+
+    // 3 days before Feb 28 at 09:00 Asia/Shanghai = Feb 25 01:00 UTC
+    const notifyUtc = computeSubscriptionNotifyAt({
+      nextBillingAt: feb28Noon,
+      notifyDaysBefore: 3,
+      notifyHour: 9,
+      timezone: 'Asia/Shanghai',
+    });
+    expect(notifyUtc).toBe(Date.UTC(2026, 1, 25, 1, 0, 0));
   });
 });

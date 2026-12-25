@@ -12,6 +12,9 @@ import type {
   InviteCodeItem,
   PublishInfo,
   ReminderItem,
+  SubscriptionAnalytics,
+  SubscriptionDeliveryLogItem,
+  SubscriptionItem,
   TagSummary,
   UserProfile,
 } from '@docat/shared';
@@ -340,4 +343,82 @@ export const api = {
     request<{ items: DeliveryLogItem[] }>(`/api/v1/reminders/${id}/deliveries`),
   deleteReminder: (id: string) =>
     request<{ deleted: boolean }>(`/api/v1/reminders/${id}`, { method: 'DELETE' }),
+
+  // Subscriptions (Wallos-inspired)
+  getSubscriptions: (params?: { status?: string; category?: string; currency?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.currency) sp.set('currency', params.currency);
+    const qs = sp.toString();
+    return request<{ items: SubscriptionItem[]; analytics: SubscriptionAnalytics }>(
+      `/api/v1/subscriptions${qs ? `?${qs}` : ''}`,
+    );
+  },
+  createSubscription: (body: {
+    documentId?: string | null;
+    name: string;
+    icon?: string | null;
+    url?: string | null;
+    notes?: string | null;
+    price: number;
+    currency: string;
+    billingCycle: 'daily' | 'weekly' | 'monthly' | 'yearly';
+    billingInterval: number;
+    startDate: number;
+    nextBillingAt?: number;
+    autoRenew: boolean;
+    category: string;
+    paymentMethod?: string | null;
+    status?: 'active' | 'paused' | 'cancelled';
+    notifyEnabled: boolean;
+    notifyDaysBefore: number;
+    notifyHour: number;
+    timezone: string;
+    channelIds?: string[];
+  }) =>
+    request<SubscriptionItem>('/api/v1/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateSubscription: (
+    id: string,
+    body: Partial<{
+      documentId: string | null;
+      name: string;
+      icon: string | null;
+      url: string | null;
+      notes: string | null;
+      price: number;
+      currency: string;
+      billingCycle: 'daily' | 'weekly' | 'monthly' | 'yearly';
+      billingInterval: number;
+      startDate: number;
+      nextBillingAt: number;
+      autoRenew: boolean;
+      category: string;
+      paymentMethod: string | null;
+      status: 'active' | 'paused' | 'cancelled';
+      notifyEnabled: boolean;
+      notifyDaysBefore: number;
+      notifyHour: number;
+      timezone: string;
+      channelIds: string[];
+    }>,
+  ) =>
+    request<SubscriptionItem>(`/api/v1/subscriptions/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  renewSubscription: (id: string) =>
+    request<SubscriptionItem>(`/api/v1/subscriptions/${id}/renew`, { method: 'POST' }),
+  triggerSubscriptionNow: (id: string) =>
+    request<{ queuedCount: number; deliveryIds: string[] }>(
+      `/api/v1/subscriptions/${id}/trigger-now`,
+      { method: 'POST' },
+    ),
+  getSubscriptionDeliveries: (id: string) =>
+    request<{ items: SubscriptionDeliveryLogItem[] }>(`/api/v1/subscriptions/${id}/deliveries`),
+  deleteSubscription: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/subscriptions/${id}`, { method: 'DELETE' }),
 };

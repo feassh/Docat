@@ -3,6 +3,7 @@ import {
   Bell,
   ChevronDown,
   ChevronRight,
+  CreditCard,
   FilePlus2,
   Globe,
   LogOut,
@@ -19,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type DragEvent } from 'react';
 
-export type ActiveTab = 'doc' | 'reminders' | 'channels' | 'settings' | 'trash' | 'admin';
+export type ActiveTab = 'doc' | 'reminders' | 'subscriptions' | 'channels' | 'settings' | 'trash' | 'admin';
 
 interface SidebarProps {
   user: UserProfile;
@@ -245,6 +246,19 @@ export function Sidebar({
         >
           <Bell className="w-4 h-4 text-indigo-500" />
           日程提醒
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelectTab('subscriptions')}
+          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm cursor-pointer ${
+            activeTab === 'subscriptions'
+              ? 'bg-neutral-200/80 dark:bg-neutral-800 font-medium'
+              : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <CreditCard className="w-4 h-4 text-rose-500" />
+          订阅记录
         </button>
 
         <button

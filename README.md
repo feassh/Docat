@@ -8,6 +8,7 @@
 - **多用户邀请制与双模式鉴权**：支持首次部署**管理员初始化**（首个注册用户自动成为管理员，无需邀请码），后续注册严格要求管理员生成的**一次性邀请码**；仅保留**邮箱密码登录**与**已绑定 GitHub 账号快捷登录**（登录后可在设置页绑定/解绑 GitHub）；Web 端采用 `HttpOnly Cookie`，同时支持 `X-Client-Type: native` + `Authorization: Bearer` 与 Refresh Token 轮换（原生面向未来 App 端）。
 - **Markdown 块级文档与知识库**：无限层级文档树（Fractional Indexing O(1) 拖拽排序）、TipTap 斜杠命令编辑器、R2 图片上传与 SHA-256 去重、乐观锁防覆盖、256KB 分层存储（D1/R2）、SQLite FTS5 全文检索（支持标签联合过滤）、**标签系统、收藏夹、双向链接（`[[文档]]` Backlinks）、R2 版本历史快照与一键回滚、全库 Markdown + 附件 ZIP 导出**、回收站恢复。
 - **多渠道日程提醒生态**：完整 **RFC 5545 RRULE 可视化配置器**、文档章节锚点内联提醒、免打扰时段、多档推迟（Snooze）、**iCalendar (`.ics`) 日历订阅源（支持密钥重置）**；每分钟 Cron 乐观锁扫描 + Cloudflare Queues 异步扇出重试；内置 **10 大推送渠道**：飞书、钉钉（含加签）、企业微信、Telegram、Discord、Slack、Bark、Email (Resend)、Web Push (VAPID + `aes128gcm`)、自定义 Webhook。
+- **订阅记录管理（类 Wallos）**：支持多币种（CNY/USD/EUR/HKD/JPY 等自动折算）与任意计费周期（天/周/月/年及自定义间隔）、月/年均总支出与分类占比分析、自动续期滚动与手动推进周期、关联管理后台与知识库文档，并支持设置提前 N 天与本地整点时刻，通过全部 **10 大推送渠道** 自动推送续费提醒（含投递日志与即时测试）。
 - **公开知识库发布**：支持单页快照或**整棵文档树发布（带左侧目录导航、面包屑与上下篇切换）**、可选访问密码与自动过期时间、**动态 SEO `sitemap.xml` / `robots.txt`**、KV 边缘缓存 + R2 资产白名单隔离。
 
 ## 本地快速启动

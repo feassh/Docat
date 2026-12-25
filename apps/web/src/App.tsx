@@ -9,6 +9,7 @@ import { RemindersView } from './components/RemindersView';
 import { SearchModal } from './components/SearchModal';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
+import { SubscriptionsView } from './components/SubscriptionsView';
 import { TrashView } from './components/TrashView';
 import { api } from './lib/api';
 
@@ -212,6 +213,18 @@ export function App() {
 
       {activeTab === 'reminders' && (
         <RemindersView
+          user={user}
+          docs={tree}
+          channels={channels}
+          onOpenDoc={(id) => {
+            setActiveDocId(id);
+            setActiveTab('doc');
+          }}
+        />
+      )}
+
+      {activeTab === 'subscriptions' && (
+        <SubscriptionsView
           user={user}
           docs={tree}
           channels={channels}

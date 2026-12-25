@@ -9,6 +9,7 @@ import type { Env } from '../src/env.js';
 import { createApiApp } from '../src/index.js';
 import { processSingleDelivery } from '../src/jobs/consumer.js';
 import { runScheduledReminders } from '../src/jobs/scheduler.js';
+import { runScheduledSubscriptions } from '../src/jobs/subscription-scheduler.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INIT_SQL = readFileSync(
@@ -17,6 +18,10 @@ const INIT_SQL = readFileSync(
 );
 const MIGRATION_0002_SQL = readFileSync(
   resolve(__dirname, '../../../packages/db/migrations/0002_roles_invites.sql'),
+  'utf8',
+);
+const MIGRATION_0003_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0003_subscriptions.sql'),
   'utf8',
 );
 
@@ -29,6 +34,7 @@ function createSqliteD1(): D1Database {
   sqlite.exec('PRAGMA foreign_keys = ON;');
   sqlite.exec(INIT_SQL);
   sqlite.exec(MIGRATION_0002_SQL);
+  sqlite.exec(MIGRATION_0003_SQL);
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => ({
     bind(...values: unknown[]) {
@@ -937,5 +943,170 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('verifies Wallos-inspired Subscriptions: multi-currency analytics, renewal Cron -> Queue -> Consumer delivery logs, and auto-renew rollover', async () => {
+    const apiApp = createApiApp();
+    const { env, queued } = createTestEnv();
+
+    // Register admin user
+    const regRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({
+          email: 'sub-user@example.com',
+          password: 'Password123!',
+          displayName: 'SubUser',
+        }),
+      },
+      env,
+    );
+    const token = ((await regRes.json()) as any).data.tokens.accessToken as string;
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // Create default webhook channel
+    const chRes = await apiApp.request(
+      'http://localhost/api/v1/channels',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          type: 'webhook',
+          name: '续费通知 Hook',
+          config: { url: 'https://hooks.example.com/subs', method: 'POST' },
+          isDefault: true,
+        }),
+      },
+      env,
+    );
+    const channel = ((await chRes.json()) as any).data;
+
+    // Anchor timestamp: 2026-06-10 09:30 Asia/Shanghai (01:30 UTC)
+    const now = Date.UTC(2026, 5, 10, 1, 30, 0);
+    // Subscription 1: USD 20/month due in 3 days (2026-06-13) -> notifyDaysBefore=3 at 09:00 => 2026-06-10 09:00 (due NOW!)
+    const dueBilling = Date.UTC(2026, 5, 13, 4, 0, 0);
+    const sub1Res = await apiApp.request(
+      'http://localhost/api/v1/subscriptions',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'ChatGPT Plus',
+          icon: '🤖',
+          price: 20,
+          currency: 'USD',
+          billingCycle: 'monthly',
+          billingInterval: 1,
+          startDate: dueBilling,
+          nextBillingAt: dueBilling,
+          autoRenew: true,
+          category: 'AI 服务',
+          paymentMethod: '信用卡',
+          notifyEnabled: true,
+          notifyDaysBefore: 3,
+          notifyHour: 9,
+          timezone: 'Asia/Shanghai',
+          channelIds: [channel.id],
+        }),
+      },
+      env,
+    );
+    expect(sub1Res.status).toBe(201);
+    const sub1 = ((await sub1Res.json()) as any).data;
+
+    // Subscription 2: CNY 120/year -> CNY 10/month
+    const sub2Res = await apiApp.request(
+      'http://localhost/api/v1/subscriptions',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: '云域名续费',
+          icon: '🌐',
+          price: 120,
+          currency: 'CNY',
+          billingCycle: 'yearly',
+          billingInterval: 1,
+          startDate: Date.UTC(2026, 11, 1, 4, 0, 0),
+          nextBillingAt: Date.UTC(2026, 11, 1, 4, 0, 0),
+          autoRenew: true,
+          category: '域名/主机',
+          notifyEnabled: true,
+          notifyDaysBefore: 7,
+          notifyHour: 9,
+          timezone: 'Asia/Shanghai',
+        }),
+      },
+      env,
+    );
+    expect(sub2Res.status).toBe(201);
+
+    // Verify multi-currency analytics (20 USD * 7.2 = 144 CNY + 10 CNY = 154 CNY/month)
+    const listRes = await apiApp.request(
+      'http://localhost/api/v1/subscriptions?currency=CNY',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = ((await listRes.json()) as any).data;
+    expect(listJson.items.length).toBe(2);
+    expect(listJson.analytics.activeCount).toBe(2);
+    expect(listJson.analytics.monthlyTotal).toBe(154);
+    expect(listJson.analytics.yearlyTotal).toBe(1848);
+
+    // Force sub1's next_notify_at to be due at `now` and run Cron Scheduler
+    await env.DB.prepare('UPDATE subscriptions SET next_notify_at = ? WHERE id = ?')
+      .bind(now - 60_000, sub1.id)
+      .run();
+
+    const cronRes = await runScheduledSubscriptions(env, now);
+    expect(cronRes.claimedNotify).toBe(1);
+    expect(cronRes.queuedDeliveries).toBe(1);
+    expect(queued.length).toBe(1);
+    expect(queued[0]!.source).toBe('subscription');
+    expect(queued[0]!.payload.title).toContain('ChatGPT Plus');
+
+    // Re-running Cron must not duplicate notification
+    const cronRes2 = await runScheduledSubscriptions(env, now);
+    expect(cronRes2.claimedNotify).toBe(0);
+
+    // Consume queued notification via unified consumer
+    let dispatchedBody = '';
+    const outcome = await processSingleDelivery(env, queued[0]!, {
+      fetchImpl: async (_url, init) => {
+        dispatchedBody = String(init?.body ?? '');
+        return new Response('ok', { status: 200 });
+      },
+    });
+    expect(outcome.action).toBe('ack');
+    expect(dispatchedBody).toContain('ChatGPT Plus');
+
+    // Verify delivery audit log
+    const logsRes = await apiApp.request(
+      `http://localhost/api/v1/subscriptions/${sub1.id}/deliveries`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const logsJson = ((await logsRes.json()) as any).data;
+    expect(logsJson.items.length).toBe(1);
+    expect(logsJson.items[0].status).toBe('sent');
+    expect(logsJson.items[0].responseCode).toBe(200);
+
+    // Verify auto-renew rollover after billing date passes (2026-06-14)
+    const afterDue = Date.UTC(2026, 5, 14, 4, 0, 0);
+    const rollSummary = await runScheduledSubscriptions(env, afterDue);
+    expect(rollSummary.autoRenewed).toBe(1);
+
+    // Verify manual renew advances billing cycle cleanly
+    const renewRes = await apiApp.request(
+      `http://localhost/api/v1/subscriptions/${sub1.id}/renew`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(renewRes.status).toBe(200);
+    const renewed = ((await renewRes.json()) as any).data;
+    expect(renewed.nextBillingAt).toBeGreaterThan(Date.UTC(2026, 6, 15, 0, 0, 0));
   });
 });

@@ -349,3 +349,83 @@ export const syncSequences = sqliteTable('sync_sequences', {
     .references(() => workspaces.id, { onDelete: 'cascade' }),
   currentSeq: integer('current_seq').notNull().default(0),
 });
+
+// ==================== 5. 订阅记录与续费推送（Wallos-inspired） ====================
+
+export const subscriptions = sqliteTable(
+  'subscriptions',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'set null' }),
+    name: text('name').notNull(),
+    icon: text('icon'),
+    url: text('url'),
+    notes: text('notes'),
+    priceCents: integer('price_cents').notNull(), // Stored as minor units (e.g. 1999 = 19.99)
+    currency: text('currency').notNull().default('CNY'),
+    billingCycle: text('billing_cycle').notNull().default('monthly'), // 'daily' | 'weekly' | 'monthly' | 'yearly'
+    billingInterval: integer('billing_interval').notNull().default(1),
+    startDate: integer('start_date').notNull(),
+    nextBillingAt: integer('next_billing_at').notNull(),
+    autoRenew: integer('auto_renew').notNull().default(1),
+    category: text('category').notNull().default('未分类'),
+    paymentMethod: text('payment_method'),
+    status: text('status').notNull().default('active'), // 'active' | 'paused' | 'cancelled'
+    notifyEnabled: integer('notify_enabled').notNull().default(1),
+    notifyDaysBefore: integer('notify_days_before').notNull().default(3),
+    notifyHour: integer('notify_hour').notNull().default(9),
+    timezone: text('timezone').notNull().default('Asia/Shanghai'),
+    nextNotifyAt: integer('next_notify_at'),
+    lastNotifiedAt: integer('last_notified_at'),
+    version: integer('version').notNull().default(1),
+    syncSeq: integer('sync_seq').notNull().default(0),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+    deletedAt: integer('deleted_at'),
+  },
+  (table) => [
+    index('idx_subscriptions_workspace').on(table.workspaceId, table.deletedAt, table.nextBillingAt),
+  ],
+);
+
+export const subscriptionChannels = sqliteTable(
+  'subscription_channels',
+  {
+    subscriptionId: text('subscription_id')
+      .notNull()
+      .references(() => subscriptions.id, { onDelete: 'cascade' }),
+    channelId: text('channel_id')
+      .notNull()
+      .references(() => notificationChannels.id, { onDelete: 'cascade' }),
+  },
+  (table) => [primaryKey({ columns: [table.subscriptionId, table.channelId] })],
+);
+
+export const subscriptionDeliveries = sqliteTable(
+  'subscription_deliveries',
+  {
+    id: text('id').primaryKey(),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    subscriptionId: text('subscription_id')
+      .notNull()
+      .references(() => subscriptions.id, { onDelete: 'cascade' }),
+    channelId: text('channel_id')
+      .notNull()
+      .references(() => notificationChannels.id, { onDelete: 'cascade' }),
+    scheduledAt: integer('scheduled_at').notNull(),
+    status: text('status').notNull().default('queued'), // 'queued' | 'sent' | 'failed' | 'deferred'
+    attemptCount: integer('attempt_count').notNull().default(0),
+    responseCode: integer('response_code'),
+    errorMessage: text('error_message'),
+    sentAt: integer('sent_at'),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [index('idx_sub_deliveries_sub').on(table.subscriptionId, table.createdAt)],
+);

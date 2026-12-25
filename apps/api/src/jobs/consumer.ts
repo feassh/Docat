@@ -1,4 +1,9 @@
-import { createDb, notificationChannels, reminderDeliveries } from '@docat/db';
+import {
+  createDb,
+  notificationChannels,
+  reminderDeliveries,
+  subscriptionDeliveries,
+} from '@docat/db';
 import { decryptJson, dispatchNotification } from '@docat/notify';
 import type { ChannelType, NotifyQueueMessage } from '@docat/shared';
 import { eq } from 'drizzle-orm';
@@ -19,10 +24,35 @@ export async function processSingleDelivery(
   const now = Date.now();
   const attempts = options.attempts ?? 1;
   const maxRetries = options.maxRetries ?? 5;
+  const isSubscription = msg.source === 'subscription';
 
-  const delivery = await db.query.reminderDeliveries.findFirst({
-    where: eq(reminderDeliveries.id, msg.deliveryId),
-  });
+  const delivery = isSubscription
+    ? await db.query.subscriptionDeliveries.findFirst({
+        where: eq(subscriptionDeliveries.id, msg.deliveryId),
+      })
+    : await db.query.reminderDeliveries.findFirst({
+        where: eq(reminderDeliveries.id, msg.deliveryId),
+      });
+
+  const updateDelivery = async (patch: {
+    status: string;
+    attemptCount: number;
+    responseCode?: number | null;
+    errorMessage?: string | null;
+    sentAt?: number | null;
+  }) => {
+    if (isSubscription) {
+      await db
+        .update(subscriptionDeliveries)
+        .set({ ...patch, updatedAt: now })
+        .where(eq(subscriptionDeliveries.id, msg.deliveryId));
+    } else {
+      await db
+        .update(reminderDeliveries)
+        .set({ ...patch, updatedAt: now })
+        .where(eq(reminderDeliveries.id, msg.deliveryId));
+    }
+  };
 
   // Consumer-side idempotency guard
   if (!delivery || delivery.status === 'sent') {
@@ -34,15 +64,11 @@ export async function processSingleDelivery(
   });
 
   if (!channel || !channel.isEnabled) {
-    await db
-      .update(reminderDeliveries)
-      .set({
-        status: 'failed',
-        attemptCount: attempts,
-        errorMessage: '推送渠道已删除或被禁用',
-        updatedAt: now,
-      })
-      .where(eq(reminderDeliveries.id, msg.deliveryId));
+    await updateDelivery({
+      status: 'failed',
+      attemptCount: attempts,
+      errorMessage: '推送渠道已删除或被禁用',
+    });
     return { action: 'ack' };
   }
 
@@ -53,15 +79,11 @@ export async function processSingleDelivery(
       getEncryptionKey(env),
     );
   } catch (err) {
-    await db
-      .update(reminderDeliveries)
-      .set({
-        status: 'failed',
-        attemptCount: attempts,
-        errorMessage: `渠道密钥解密失败: ${err instanceof Error ? err.message : 'unknown'}`,
-        updatedAt: now,
-      })
-      .where(eq(reminderDeliveries.id, msg.deliveryId));
+    await updateDelivery({
+      status: 'failed',
+      attemptCount: attempts,
+      errorMessage: `渠道密钥解密失败: ${err instanceof Error ? err.message : 'unknown'}`,
+    });
     return { action: 'ack' };
   }
 
@@ -76,17 +98,13 @@ export async function processSingleDelivery(
   );
 
   if (result.ok) {
-    await db
-      .update(reminderDeliveries)
-      .set({
-        status: 'sent',
-        attemptCount: attempts,
-        responseCode: result.statusCode ?? 200,
-        errorMessage: null,
-        sentAt: now,
-        updatedAt: now,
-      })
-      .where(eq(reminderDeliveries.id, msg.deliveryId));
+    await updateDelivery({
+      status: 'sent',
+      attemptCount: attempts,
+      responseCode: result.statusCode ?? 200,
+      errorMessage: null,
+      sentAt: now,
+    });
 
     if (channel.lastError) {
       await db
@@ -99,16 +117,12 @@ export async function processSingleDelivery(
   }
 
   const shouldRetry = result.retryable && attempts < maxRetries;
-  await db
-    .update(reminderDeliveries)
-    .set({
-      status: shouldRetry ? 'queued' : 'failed',
-      attemptCount: attempts,
-      responseCode: result.statusCode ?? null,
-      errorMessage: result.errorMessage ?? '推送投递失败',
-      updatedAt: now,
-    })
-    .where(eq(reminderDeliveries.id, msg.deliveryId));
+  await updateDelivery({
+    status: shouldRetry ? 'queued' : 'failed',
+    attemptCount: attempts,
+    responseCode: result.statusCode ?? null,
+    errorMessage: result.errorMessage ?? '推送投递失败',
+  });
 
   if (!shouldRetry) {
     await db
@@ -126,7 +140,7 @@ export async function processSingleDelivery(
 }
 
 /**
- * Cloudflare Queues Consumer handler for `docat-notify-queue`.
+ * Cloudflare Queues Consumer handler for `docat-notify-queue` (handles both reminders and subscriptions).
  */
 export async function handleNotifyQueue(
   batch: MessageBatch<NotifyQueueMessage>,
