@@ -16,6 +16,7 @@ export const users = sqliteTable('users', {
   avatarUrl: text('avatar_url'),
   passwordHash: text('password_hash'),
   role: text('role').notNull().default('user'), // 'admin' | 'user'
+  disabledAt: integer('disabled_at'),
   timezone: text('timezone').notNull().default('Asia/Shanghai'),
   quietHoursJson: text('quiet_hours_json'),
   autoRevisionEnabled: integer('auto_revision_enabled').notNull().default(0),
@@ -66,13 +67,50 @@ export const refreshTokens = sqliteTable(
     userId: text('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    familyId: text('family_id'),
     deviceId: text('device_id'),
+    userAgent: text('user_agent'),
+    ipAddress: text('ip_address'),
     tokenHash: text('token_hash').notNull().unique(),
     expiresAt: integer('expires_at').notNull(),
     revokedAt: integer('revoked_at'),
+    lastUsedAt: integer('last_used_at'),
     createdAt: integer('created_at').notNull(),
   },
-  (table) => [index('idx_refresh_tokens_user').on(table.userId)],
+  (table) => [
+    index('idx_refresh_tokens_user').on(table.userId),
+    index('idx_refresh_tokens_family').on(table.familyId),
+  ],
+);
+
+export const passwordResetTokens = sqliteTable(
+  'password_reset_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    email: text('email').notNull(),
+    codeHash: text('code_hash').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    expiresAt: integer('expires_at').notNull(),
+    consumedAt: integer('consumed_at'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_password_reset_email').on(table.email, table.createdAt),
+    index('idx_password_reset_user').on(table.userId, table.createdAt),
+  ],
+);
+
+export const rateLimits = sqliteTable(
+  'rate_limits',
+  {
+    key: text('key').primaryKey(),
+    count: integer('count').notNull(),
+    resetAt: integer('reset_at').notNull(),
+  },
+  (table) => [index('idx_rate_limits_reset').on(table.resetAt)],
 );
 
 export const userDevices = sqliteTable(

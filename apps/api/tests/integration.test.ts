@@ -8,6 +8,7 @@ import { createPublicApp, type PublicEnv } from '../../public-site/src/index.js'
 import type { Env } from '../src/env.js';
 import { createApiApp } from '../src/index.js';
 import { processSingleDelivery } from '../src/jobs/consumer.js';
+import { runDailyGarbageCollection } from '../src/jobs/gc.js';
 import { runScheduledReminders } from '../src/jobs/scheduler.js';
 import { runScheduledSubscriptions } from '../src/jobs/subscription-scheduler.js';
 
@@ -28,6 +29,10 @@ const MIGRATION_0004_SQL = readFileSync(
   resolve(__dirname, '../../../packages/db/migrations/0004_user_auto_revision.sql'),
   'utf8',
 );
+const MIGRATION_0005_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0005_security_admin_gc.sql'),
+  'utf8',
+);
 
 /**
  * Lightweight D1Database adapter over Node 24's built-in `node:sqlite` (DatabaseSync),
@@ -40,6 +45,7 @@ function createSqliteD1(): D1Database {
   sqlite.exec(MIGRATION_0002_SQL);
   sqlite.exec(MIGRATION_0003_SQL);
   sqlite.exec(MIGRATION_0004_SQL);
+  sqlite.exec(MIGRATION_0005_SQL);
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => ({
     bind(...values: unknown[]) {
@@ -788,6 +794,8 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     expect(((await status0.json()) as any).data).toEqual({
       initialized: false,
       githubEnabled: true,
+      emailResetEnabled: false,
+      turnstileSiteKey: null,
     });
 
     // 2. Removed Email OTP routes return 404
@@ -1196,5 +1204,557 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     expect(renewRes.status).toBe(200);
     const renewed = ((await renewRes.json()) as any).data;
     expect(renewed.nextBillingAt).toBeGreaterThan(Date.UTC(2026, 6, 15, 0, 0, 0));
+  });
+
+  it('verifies P0 security: password change/reset, session management, token reuse detection, admin user management, rate limits, and prod secret fail-fast', async () => {
+    const apiApp = createApiApp();
+    const publicApp = createPublicApp();
+    const { env, publicEnv } = createTestEnv();
+
+    // 1. Prod secret fail-fast: missing/default JWT_SECRET in prod must reject (500), never silently sign
+    const prodBadEnv: Env = { ...env, ENVIRONMENT: 'prod', JWT_SECRET: '' };
+    const prodFailRes = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ email: 'prod@example.com', password: 'Password123!' }),
+      },
+      prodBadEnv,
+    );
+    expect(prodFailRes.status).toBe(500);
+
+    // 2. Register admin & invite a regular member
+    const adminReg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native', 'X-Device-Id': 'admin-dev-1' },
+        body: JSON.stringify({ email: 'sec-admin@example.com', password: 'AdminPass123!', displayName: 'SecAdmin' }),
+      },
+      env,
+    );
+    expect(adminReg.status).toBe(201);
+    const adminJson = ((await adminReg.json()) as any).data;
+    const adminToken: string = adminJson.tokens.accessToken;
+    const adminRefresh1: string = adminJson.tokens.refreshToken;
+    const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+    // Update workspace name & icon via PATCH /auth/me
+    const wsUpdateRes = await apiApp.request(
+      'http://localhost/api/v1/auth/me',
+      {
+        method: 'PATCH',
+        headers: adminHeaders,
+        body: JSON.stringify({ workspaceName: '核心知识库', workspaceIcon: '🚀' }),
+      },
+      env,
+    );
+    expect(wsUpdateRes.status).toBe(200);
+    const wsProfile = ((await wsUpdateRes.json()) as any).data;
+    expect(wsProfile.workspaceName).toBe('核心知识库');
+    expect(wsProfile.workspaceIcon).toBe('🚀');
+
+    // Create a second login session for admin, inspect /sessions, and test Refresh Token Reuse Detection
+    const login2Res = await apiApp.request(
+      'http://localhost/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Type': 'native',
+          'X-Device-Id': 'admin-dev-2',
+          'User-Agent': 'Mozilla/5.0 Chrome/120.0 Windows',
+        },
+        body: JSON.stringify({ email: 'sec-admin@example.com', password: 'AdminPass123!' }),
+      },
+      env,
+    );
+    expect(login2Res.status).toBe(200);
+    const adminRefresh2: string = ((await login2Res.json()) as any).data.tokens.refreshToken;
+
+    const sessionsRes = await apiApp.request(
+      'http://localhost/api/v1/auth/sessions',
+      { headers: { Authorization: `Bearer ${adminToken}`, 'X-Refresh-Token': adminRefresh2 } },
+      env,
+    );
+    expect(sessionsRes.status).toBe(200);
+    const sessions = ((await sessionsRes.json()) as any).data.items as Array<any>;
+    expect(sessions.length).toBe(2);
+    expect(sessions.some((s) => s.isCurrent && s.deviceId === 'admin-dev-2')).toBe(true);
+
+    // Rotate adminRefresh1 -> adminRefresh1b, then replay stale adminRefresh1 -> MUST revoke adminRefresh1b (family reuse detection!)
+    const rot1Res = await apiApp.request(
+      'http://localhost/api/v1/auth/refresh',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ refreshToken: adminRefresh1 }),
+      },
+      env,
+    );
+    expect(rot1Res.status).toBe(200);
+    const adminRefresh1b: string = ((await rot1Res.json()) as any).data.tokens.refreshToken;
+
+    const replayRes = await apiApp.request(
+      'http://localhost/api/v1/auth/refresh',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ refreshToken: adminRefresh1 }),
+      },
+      env,
+    );
+    expect(replayRes.status).toBe(401);
+
+    // The legitimate descendant token adminRefresh1b must now be revoked too!
+    const compromisedFollowup = await apiApp.request(
+      'http://localhost/api/v1/auth/refresh',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ refreshToken: adminRefresh1b }),
+      },
+      env,
+    );
+    expect(compromisedFollowup.status).toBe(401);
+
+    // Change password with revokeOtherSessions: true (keeps adminRefresh2, rejects old password)
+    const chPwdRes = await apiApp.request(
+      'http://localhost/api/v1/auth/change-password',
+      {
+        method: 'POST',
+        headers: { ...adminHeaders, 'X-Refresh-Token': adminRefresh2 },
+        body: JSON.stringify({
+          currentPassword: 'AdminPass123!',
+          newPassword: 'NewAdminPass456!',
+          revokeOtherSessions: true,
+        }),
+      },
+      env,
+    );
+    expect(chPwdRes.status).toBe(200);
+
+    // 3. Invite a regular user, test Forgot/Reset Password via mocked Resend email, and Admin User Management
+    const invRes = await apiApp.request(
+      'http://localhost/api/v1/admin/invites',
+      { method: 'POST', headers: adminHeaders, body: JSON.stringify({ count: 1 }) },
+      env,
+    );
+    const inviteCode: string = ((await invRes.json()) as any).data.items[0].code;
+
+    const memberReg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({
+          email: 'member@example.com',
+          password: 'MemberPass123!',
+          displayName: 'Member',
+          inviteCode,
+        }),
+      },
+      env,
+    );
+    expect(memberReg.status).toBe(201);
+    const memberData = ((await memberReg.json()) as any).data;
+    const memberId: string = memberData.user.id;
+    const memberToken: string = memberData.tokens.accessToken;
+
+    // Forgot + Reset Password flow with mocked Resend
+    let sentCode = '';
+    const originalFetch = globalThis.fetch;
+    env.RESEND_API_KEY = 're_test_key';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('api.resend.com/emails')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        const m = /(\d{6})/.exec(body.text ?? '');
+        if (m?.[1]) sentCode = m[1];
+        return new Response(JSON.stringify({ id: 'email_1' }), { status: 200 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const forgotRes = await apiApp.request(
+        'http://localhost/api/v1/auth/forgot-password',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'member@example.com' }),
+        },
+        env,
+      );
+      expect(forgotRes.status).toBe(200);
+      expect(sentCode).toMatch(/^\d{6}$/);
+
+      // Wrong code fails
+      const badReset = await apiApp.request(
+        'http://localhost/api/v1/auth/reset-password',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'member@example.com',
+            code: '000000',
+            newPassword: 'ResetPass789!',
+          }),
+        },
+        env,
+      );
+      expect(badReset.status).toBe(400);
+
+      // Correct code succeeds
+      const okReset = await apiApp.request(
+        'http://localhost/api/v1/auth/reset-password',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'member@example.com',
+            code: sentCode,
+            newPassword: 'ResetPass789!',
+          }),
+        },
+        env,
+      );
+      expect(okReset.status).toBe(200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Admin resets member password -> returns temporary password
+    const adminResetRes = await apiApp.request(
+      `http://localhost/api/v1/admin/users/${memberId}/reset-password`,
+      { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) },
+      env,
+    );
+    expect(adminResetRes.status).toBe(200);
+    const tempPwd: string = ((await adminResetRes.json()) as any).data.temporaryPassword;
+    expect(tempPwd.length).toBeGreaterThanOrEqual(12);
+
+    // Admin disables member -> member's existing access token is IMMEDIATELY rejected (403)
+    const disableRes = await apiApp.request(
+      `http://localhost/api/v1/admin/users/${memberId}`,
+      { method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ disabled: true }) },
+      env,
+    );
+    expect(disableRes.status).toBe(200);
+
+    const disabledMe = await apiApp.request(
+      'http://localhost/api/v1/auth/me',
+      { headers: { Authorization: `Bearer ${memberToken}` } },
+      env,
+    );
+    expect(disabledMe.status).toBe(403);
+
+    // Admin cannot disable self or demote last admin
+    const selfDisable = await apiApp.request(
+      `http://localhost/api/v1/admin/users/${adminJson.user.id}`,
+      { method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ disabled: true }) },
+      env,
+    );
+    expect(selfDisable.status).toBe(400);
+
+    // Admin deletes member cleanly
+    const delUserRes = await apiApp.request(
+      `http://localhost/api/v1/admin/users/${memberId}`,
+      { method: 'DELETE', headers: adminHeaders },
+      env,
+    );
+    expect(delUserRes.status).toBe(200);
+
+    // 4. Login & Public Page Unlock Rate-Limiting (429)
+    for (let i = 0; i < 10; i++) {
+      await apiApp.request(
+        'http://localhost/api/v1/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+          body: JSON.stringify({ email: 'brute@example.com', password: 'wrong' }),
+        },
+        env,
+      );
+    }
+    const rateLimitedLogin = await apiApp.request(
+      'http://localhost/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+        body: JSON.stringify({ email: 'brute@example.com', password: 'wrong' }),
+      },
+      env,
+    );
+    expect(rateLimitedLogin.status).toBe(429);
+
+    // Public unlock rate-limit (10 attempts per 15 min per slug+IP -> 11th returns 429)
+    const secretDocRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ title: '加密文档', contentMd: '私密内容' }),
+      },
+      env,
+    );
+    const secretDoc = ((await secretDocRes.json()) as any).data;
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${secretDoc.id}/publish`,
+      {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ slug: 'locked-rl-test', visibility: 'unlisted', autoPublish: false, password: 'correct-password' }),
+      },
+      env,
+    );
+    for (let i = 0; i < 10; i++) {
+      const f = new FormData();
+      f.append('password', 'wrong');
+      const r = await publicApp.request(
+        'http://localhost/p/locked-rl-test/unlock',
+        { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.20' }, body: f },
+        publicEnv,
+      );
+      expect(r.status).toBe(401);
+    }
+    const f11 = new FormData();
+    f11.append('password', 'wrong');
+    const rlUnlock = await publicApp.request(
+      'http://localhost/p/locked-rl-test/unlock',
+      { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.20' }, body: f11 },
+      publicEnv,
+    );
+    expect(rlUnlock.status).toBe(429);
+  });
+
+  it('verifies P0 data lifecycle: MD & ZIP round-trip import, conflict forceOverwrite backup, cascade trash/restore, empty trash, and R2 orphan asset GC', async () => {
+    const apiApp = createApiApp();
+    const { env } = createTestEnv();
+
+    // Register user
+    const reg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ email: 'gc-user@example.com', password: 'Password123!', displayName: 'GCUser' }),
+      },
+      env,
+    );
+    const token: string = ((await reg.json()) as any).data.tokens.accessToken;
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // 1. Upload referenced + orphan assets, verify GET /assets summary & orphan cleanup
+    const uploadPng = async (name: string, seed: number) => {
+      const form = new FormData();
+      form.append('file', new File([new Uint8Array([137, 80, 78, 71, seed])], name, { type: 'image/png' }));
+      const r = await apiApp.request(
+        'http://localhost/api/v1/assets/upload',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form },
+        env,
+      );
+      return ((await r.json()) as any).data as { id: string };
+    };
+
+    const usedAsset = await uploadPng('used.png', 11);
+    const orphanAsset = await uploadPng('orphan.png', 22);
+
+    // Create parent + child docs referencing usedAsset
+    const parentRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: '架构父文档',
+          tags: ['架构'],
+          contentMd: `# 架构父文档\n\n![图](docat-asset://${usedAsset.id})`,
+        }),
+      },
+      env,
+    );
+    const parentDoc = ((await parentRes.json()) as any).data;
+
+    const childRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          parentId: parentDoc.id,
+          title: '子章节',
+          contentMd: '引用 [[架构父文档]]',
+        }),
+      },
+      env,
+    );
+    const childDoc = ((await childRes.json()) as any).data;
+
+    // 2. Verify conflict forceOverwrite automatically saves a 'conflict' revision of server content
+    const v2Res = await apiApp.request(
+      `http://localhost/api/v1/documents/${parentDoc.id}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ contentMd: `# 架构父文档（服务端新版）\n\n![图](docat-asset://${usedAsset.id})`, version: 1 }),
+      },
+      env,
+    );
+    expect(v2Res.status).toBe(200);
+
+    const forceRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${parentDoc.id}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          contentMd: `# 架构父文档（强制覆盖版）\n\n![图](docat-asset://${usedAsset.id})`,
+          version: 1, // stale!
+          forceOverwrite: true,
+        }),
+      },
+      env,
+    );
+    expect(forceRes.status).toBe(200);
+
+    const revsAfterForce = await apiApp.request(
+      `http://localhost/api/v1/documents/${parentDoc.id}/revisions`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const revItems = ((await revsAfterForce.json()) as any).data.items as Array<any>;
+    expect(revItems.some((r) => r.reason === 'conflict')).toBe(true);
+
+    // 3. Export ZIP, then import that exact ZIP under a new parent folder -> round-trip fidelity!
+    const exportRes = await apiApp.request(
+      'http://localhost/api/v1/documents/export/zip',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const exportedZipBytes = new Uint8Array(await exportRes.arrayBuffer());
+
+    const importParentRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      { method: 'POST', headers, body: JSON.stringify({ title: '导入目录', contentMd: '' }) },
+      env,
+    );
+    const importParent = ((await importParentRes.json()) as any).data;
+
+    const zipForm = new FormData();
+    zipForm.append('file', new File([exportedZipBytes], 'docat-backup.zip', { type: 'application/zip' }));
+    zipForm.append('parentId', importParent.id);
+    const zipImportRes = await apiApp.request(
+      'http://localhost/api/v1/documents/import/zip',
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: zipForm },
+      env,
+    );
+    expect(zipImportRes.status).toBe(201);
+    const zipImportJson = ((await zipImportRes.json()) as any).data;
+    expect(zipImportJson.importedDocs).toBeGreaterThanOrEqual(3);
+    expect(zipImportJson.deduplicatedAssets).toBeGreaterThanOrEqual(1);
+
+    // Also test Markdown batch import with YAML frontmatter
+    const mdImportRes = await apiApp.request(
+      'http://localhost/api/v1/documents/import/markdown',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          parentId: importParent.id,
+          files: [
+            {
+              filename: 'note.md',
+              contentMd: '---\ntitle: 导入测试笔记\ntags: [导入, 迁移]\nicon: 📥\n---\n# 内容\n关联 [[架构父文档]]',
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(mdImportRes.status).toBe(201);
+    expect(((await mdImportRes.json()) as any).data.importedDocs).toBe(1);
+
+    // 4. Asset listing, referenced deletion protection, and orphan cleanup
+    const assetsListRes = await apiApp.request(
+      'http://localhost/api/v1/assets',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(assetsListRes.status).toBe(200);
+    const assetsData = ((await assetsListRes.json()) as any).data;
+    expect(assetsData.summary.orphanCount).toBe(1);
+
+    // Deleting referenced asset without force=true returns 409
+    const delUsedRef = await apiApp.request(
+      `http://localhost/api/v1/assets/${usedAsset.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(delUsedRef.status).toBe(409);
+
+    // Cleanup orphans removes orphanAsset cleanly
+    const cleanRes = await apiApp.request(
+      'http://localhost/api/v1/assets/cleanup-orphans',
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(cleanRes.status).toBe(200);
+    expect(((await cleanRes.json()) as any).data.deletedAssets).toBe(1);
+
+    // 5. Cascade soft-delete parent -> child also moves to trash (no sidebar ghosts!)
+    const softDelRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${parentDoc.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(softDelRes.status).toBe(200);
+    expect(((await softDelRes.json()) as any).data.affectedCount).toBe(2);
+
+    const treeAfterDel = await apiApp.request(
+      'http://localhost/api/v1/documents/tree',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const treeIds = (((await treeAfterDel.json()) as any).data.items as Array<any>).map((d) => d.id);
+    expect(treeIds).not.toContain(parentDoc.id);
+    expect(treeIds).not.toContain(childDoc.id);
+
+    // Restoring ONLY child while parent is still in trash promotes child to root (parentId: null)
+    const restoreChildRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}/restore`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(restoreChildRes.status).toBe(200);
+    const restoredChildGet = await apiApp.request(
+      `http://localhost/api/v1/documents/${childDoc.id}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(((await restoredChildGet.json()) as any).data.parentId).toBeNull();
+
+    // 6. Daily GC purges trashed documents older than 30 days & empty trash clears remaining
+    const oldDeletedAt = Date.now() - 35 * 24 * 60 * 60 * 1000;
+    await env.DB.prepare('UPDATE documents SET deleted_at = ? WHERE id = ?')
+      .bind(oldDeletedAt, parentDoc.id)
+      .run();
+
+    const gcSummary = await runDailyGarbageCollection(env, Date.now());
+    expect(gcSummary.trash.purgedDocs).toBe(1);
+
+    // Soft-delete importParent subtree, then test DELETE /documents/trash (empty trash)
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${importParent.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const emptyRes = await apiApp.request(
+      'http://localhost/api/v1/documents/trash',
+      { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(((await emptyRes.json()) as any).data.purgedDocs).toBeGreaterThanOrEqual(4);
   });
 });

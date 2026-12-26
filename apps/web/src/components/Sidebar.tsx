@@ -226,7 +226,7 @@ export function Sidebar({
             title="回到总览"
             className="flex items-center gap-2 min-w-0 text-left hover:opacity-80 transition cursor-pointer"
           >
-            <span className="text-lg">🐱</span>
+            <span className="text-lg">{user.workspaceIcon || '🐱'}</span>
             <div className="min-w-0">
               <div className="text-sm font-semibold truncate">{user.workspaceName}</div>
               <div className="text-[11px] text-neutral-500 truncate">{user.email ?? user.displayName}</div>

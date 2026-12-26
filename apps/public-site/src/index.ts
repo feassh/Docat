@@ -18,7 +18,11 @@ export interface PublicEnv {
   SITE_NAME?: string;
   PUBLIC_BASE_URL?: string;
   JWT_SECRET: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
+
+const DEV_DEFAULT_JWT_SECRET = 'dev-jwt-secret-please-change-in-production-32bytes';
 
 function kvPublicKey(slug: string): string {
   return `pub:v1:${slug}`;
@@ -29,7 +33,79 @@ function unlockCookieName(publishId: string): string {
 }
 
 function getSecret(env: PublicEnv): string {
-  return env.JWT_SECRET || 'dev-jwt-secret-please-change-in-production-32bytes';
+  const val = env.JWT_SECRET?.trim();
+  if (env.ENVIRONMENT === 'prod') {
+    if (!val || val.length < 16 || val === DEV_DEFAULT_JWT_SECRET) {
+      throw new Error('生产环境未正确配置 JWT_SECRET');
+    }
+    return val;
+  }
+  return val || DEV_DEFAULT_JWT_SECRET;
+}
+
+function getClientIp(c: Context<{ Bindings: PublicEnv }>): string {
+  const cfIp = c.req.header('CF-Connecting-IP')?.trim();
+  if (cfIp) return cfIp.slice(0, 64);
+  const xff = c.req.header('X-Forwarded-For')?.split(',')[0]?.trim();
+  if (xff) return xff.slice(0, 64);
+  return 'unknown';
+}
+
+async function checkPublicRateLimit(
+  d1: D1Database,
+  key: string,
+  max: number,
+  windowMs: number,
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const now = Date.now();
+  const nextReset = now + windowMs;
+  const row = await d1
+    .prepare(
+      `INSERT INTO rate_limits (key, count, reset_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= ? THEN excluded.reset_at ELSE rate_limits.reset_at END
+       RETURNING count, reset_at`,
+    )
+    .bind(key, nextReset, now, now)
+    .first<{ count: number; reset_at: number }>();
+
+  const count = Number(row?.count ?? 1);
+  const resetAt = Number(row?.reset_at ?? nextReset);
+  return {
+    allowed: count <= max,
+    retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+  };
+}
+
+async function verifyPublicTurnstile(
+  env: PublicEnv,
+  token: string,
+  remoteIp: string,
+): Promise<boolean> {
+  const secret = env.TURNSTILE_SECRET_KEY?.trim();
+  if (!secret) return true;
+  if (!token.trim()) return false;
+
+  const body = new URLSearchParams();
+  body.set('secret', secret);
+  body.set('response', token.trim());
+  if (remoteIp && remoteIp !== 'unknown') body.set('remoteip', remoteIp);
+
+  try {
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { success?: boolean };
+    return Boolean(data.success);
+  } catch {
+    return false;
+  }
 }
 
 function escapeXml(str: string): string {
@@ -137,7 +213,17 @@ async function servePublishedPage(
       const targetPath = childSlug
         ? `/p/${encodeURIComponent(slug)}/${encodeURIComponent(childSlug)}`
         : `/p/${encodeURIComponent(slug)}`;
-      return c.html(renderPasswordGateHtml(slug, page.title, siteName, undefined, targetPath), 401);
+      return c.html(
+        renderPasswordGateHtml(
+          slug,
+          page.title,
+          siteName,
+          undefined,
+          targetPath,
+          c.env.TURNSTILE_SITE_KEY,
+        ),
+        401,
+      );
     }
   }
 
@@ -236,10 +322,32 @@ export function createPublicApp() {
     });
   });
 
-  // Unlock password-protected public page (or subtree)
+  // Unlock password-protected public page (or subtree) with D1 rate-limiting & optional Turnstile
   app.post('/p/:slug/unlock', async (c) => {
     const slug = c.req.param('slug');
     const siteName = c.env.SITE_NAME || 'Docat';
+    const turnstileSiteKey = c.env.TURNSTILE_SITE_KEY;
+    const ip = getClientIp(c);
+
+    const [slugLimit, ipLimit] = await Promise.all([
+      checkPublicRateLimit(c.env.DB, `pub:unlock:${slug}:${ip}`, 10, 15 * 60_000),
+      checkPublicRateLimit(c.env.DB, `pub:unlock:ip:${ip}`, 30, 15 * 60_000),
+    ]);
+    if (!slugLimit.allowed || !ipLimit.allowed) {
+      const wait = Math.max(slugLimit.retryAfterSeconds, ipLimit.retryAfterSeconds);
+      return c.html(
+        renderPasswordGateHtml(
+          slug,
+          slug,
+          siteName,
+          `密码尝试过于频繁，请在 ${wait} 秒后重试`,
+          `/p/${encodeURIComponent(slug)}`,
+          turnstileSiteKey,
+        ),
+        429,
+      );
+    }
+
     const page = await loadPublicPage(c.env, slug, false);
 
     if (!page) {
@@ -248,6 +356,7 @@ export function createPublicApp() {
 
     const form = await c.req.formData();
     const password = String(form.get('password') ?? '');
+    const turnstileToken = String(form.get('cf-turnstile-response') ?? '');
     const rawRedirect = String(form.get('redirect') ?? '');
     const safeRedirect =
       rawRedirect.startsWith(`/p/${encodeURIComponent(slug)}`) || rawRedirect.startsWith(`/p/${slug}`)
@@ -258,10 +367,32 @@ export function createPublicApp() {
       return c.redirect(safeRedirect, 303);
     }
 
+    const turnstileOk = await verifyPublicTurnstile(c.env, turnstileToken, ip);
+    if (!turnstileOk) {
+      return c.html(
+        renderPasswordGateHtml(
+          slug,
+          page.title,
+          siteName,
+          '人机安全验证未通过，请重试',
+          safeRedirect,
+          turnstileSiteKey,
+        ),
+        400,
+      );
+    }
+
     const okPass = await verifyPassword(password, page.passwordHash);
     if (!okPass) {
       return c.html(
-        renderPasswordGateHtml(slug, page.title, siteName, '访问密码不正确，请重试', safeRedirect),
+        renderPasswordGateHtml(
+          slug,
+          page.title,
+          siteName,
+          '访问密码不正确，请重试',
+          safeRedirect,
+          turnstileSiteKey,
+        ),
         401,
       );
     }

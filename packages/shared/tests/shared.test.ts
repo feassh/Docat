@@ -11,7 +11,9 @@ import {
   isWithinQuietHours,
   nextQuietHoursEndUtc,
   normalizeToMonthlyPrice,
+  parseMarkdownFrontmatter,
   parseRRule,
+  parseZipArchive,
 } from '../src/index.js';
 
 describe('@docat/shared', () => {
@@ -96,22 +98,44 @@ describe('@docat/shared', () => {
     expect(endUtc).toBe(Date.UTC(2026, 0, 11, 0, 0, 0));
   });
 
-  it('builds standards-compliant UTF-8 ZIP archives with valid CRC-32', () => {
+  it('builds and parses UTF-8 ZIP archives with CRC-32 verification and path traversal guards', async () => {
     expect(crc32(new TextEncoder().encode('123456789'))).toBe(0xcbf43926);
 
     const zip = createZipArchive([
       { path: '中文目录/笔记.md', data: '# Hello Docat\n内容测试' },
       { path: 'assets/sample.bin', data: new Uint8Array([1, 2, 3, 4]) },
+      { path: '../evil.txt', data: 'should be ignored' },
     ]);
 
     const dv = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
-    // Local File Header magic PK\x03\x04
     expect(dv.getUint32(0, true)).toBe(0x04034b50);
-    // UTF-8 flag bit 11 (0x0800)
     expect(dv.getUint16(6, true) & 0x0800).toBe(0x0800);
-    // End of Central Directory magic PK\x05\x06 at tail
     expect(dv.getUint32(zip.byteLength - 22, true)).toBe(0x06054b50);
-    expect(dv.getUint16(zip.byteLength - 12, true)).toBe(2); // 2 entries
+    expect(dv.getUint16(zip.byteLength - 12, true)).toBe(3);
+
+    const parsed = await parseZipArchive(zip);
+    expect(parsed.length).toBe(2); // ../evil.txt stripped by ZIP-slip guard
+    expect(parsed[0]!.path).toBe('中文目录/笔记.md');
+    expect(new TextDecoder().decode(parsed[0]!.data)).toBe('# Hello Docat\n内容测试');
+    expect(parsed[1]!.path).toBe('assets/sample.bin');
+    expect(Array.from(parsed[1]!.data)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('parses YAML frontmatter in both Docat JSON-array and Obsidian list formats', () => {
+    const docatFm = parseMarkdownFrontmatter(
+      '---\nid: 019\ntitle: "Cloudflare 笔记"\ntags: ["cf", "r2"]\n---\n# 正文\n内容',
+    );
+    expect(docatFm.title).toBe('Cloudflare 笔记');
+    expect(docatFm.tags).toEqual(['cf', 'r2']);
+    expect(docatFm.body).toBe('# 正文\n内容');
+
+    const obsidianFm = parseMarkdownFrontmatter(
+      '---\ntitle: Obsidian Note\nicon: 🚀\ntags:\n  - #kb\n  - sync\n---\nBody text',
+    );
+    expect(obsidianFm.title).toBe('Obsidian Note');
+    expect(obsidianFm.icon).toBe('🚀');
+    expect(obsidianFm.tags).toEqual(['kb', 'sync']);
+    expect(obsidianFm.body).toBe('Body text');
   });
 
   it('calculates subscription billing cycles, month-end clamping, FX conversion, and renewal notify timestamps', () => {

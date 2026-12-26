@@ -127,3 +127,197 @@ export function createZipArchive(entries: ZipEntryInput[]): Uint8Array<ArrayBuff
   output.set(eocd, pos);
   return output;
 }
+
+export interface ParsedZipEntry {
+  path: string;
+  data: Uint8Array;
+  isDirectory: boolean;
+}
+
+export interface ParseZipOptions {
+  maxEntries?: number;
+  maxTotalUncompressedBytes?: number;
+  maxSingleEntryBytes?: number;
+}
+
+function sanitizeZipEntryPath(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes('\0')) return null;
+  const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const segments = normalized.split('/').filter((s) => s.length > 0 && s !== '.');
+  if (segments.length === 0) return null;
+  if (segments.some((s) => s === '..')) return null;
+  return segments.join('/');
+}
+
+async function inflateRawWithLimit(
+  compressed: Uint8Array,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('当前运行环境不支持 DecompressionStream，无法解压 Deflate ZIP');
+  }
+
+  const stream = new DecompressionStream('deflate-raw');
+  const writer = stream.writable.getWriter();
+  const copy = new Uint8Array(new ArrayBuffer(compressed.byteLength));
+  copy.set(compressed);
+  const writePromise = writer.write(copy).then(() => writer.close());
+
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error('ZIP 条目解压体积超出安全上限');
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    await writePromise.catch(() => {});
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Pure Web Standards ZIP archive reader supporting STORE (0) and DEFLATE (8).
+ * Guards against ZIP-slip path traversal, ZIP bombs, and CRC-32 corruption.
+ */
+export async function parseZipArchive(
+  input: Uint8Array | ArrayBuffer,
+  options: ParseZipOptions = {},
+): Promise<ParsedZipEntry[]> {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const maxEntries = options.maxEntries ?? 1000;
+  const maxTotalBytes = options.maxTotalUncompressedBytes ?? 80 * 1024 * 1024;
+  const maxSingleBytes = options.maxSingleEntryBytes ?? 20 * 1024 * 1024;
+
+  if (bytes.byteLength < 22) {
+    throw new Error('无效的 ZIP 文件（文件过小）');
+  }
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // Locate End of Central Directory (EOCD) scanning backwards
+  const minEocdOffset = Math.max(0, bytes.byteLength - 22 - 65535);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= minEocdOffset; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      const commentLen = dv.getUint16(i + 20, true);
+      if (i + 22 + commentLen === bytes.byteLength) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+
+  if (eocdOffset < 0) {
+    throw new Error('无效的 ZIP 文件（缺少中央目录结束记录）');
+  }
+
+  const totalEntries = dv.getUint16(eocdOffset + 10, true);
+  const centralSize = dv.getUint32(eocdOffset + 12, true);
+  const centralOffset = dv.getUint32(eocdOffset + 16, true);
+
+  if (totalEntries > maxEntries) {
+    throw new Error(`ZIP 文件包含过多条目（最多支持 ${maxEntries} 个文件）`);
+  }
+  if (centralOffset + centralSize > bytes.byteLength) {
+    throw new Error('ZIP 中央目录偏移越界，文件可能已损坏');
+  }
+
+  const dec = new TextDecoder('utf-8', { fatal: false });
+  const entries: ParsedZipEntry[] = [];
+  let cursor = centralOffset;
+  let cumulativeUncompressed = 0;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > bytes.byteLength || dv.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录格式损坏');
+    }
+
+    const flags = dv.getUint16(cursor + 8, true);
+    const method = dv.getUint16(cursor + 10, true);
+    const expectedCrc = dv.getUint32(cursor + 16, true);
+    const compressedSize = dv.getUint32(cursor + 20, true);
+    const uncompressedSize = dv.getUint32(cursor + 24, true);
+    const nameLen = dv.getUint16(cursor + 28, true);
+    const extraLen = dv.getUint16(cursor + 30, true);
+    const commentLen = dv.getUint16(cursor + 32, true);
+    const localHeaderOffset = dv.getUint32(cursor + 42, true);
+
+    const nameBytes = bytes.subarray(cursor + 46, cursor + 46 + nameLen);
+    const rawName = dec.decode(nameBytes);
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    // Encrypted entries are not supported
+    if ((flags & 0x0001) !== 0) {
+      throw new Error(`暂不支持加密 ZIP 条目: ${rawName}`);
+    }
+
+    const isDirectory = rawName.endsWith('/') || rawName.endsWith('\\');
+    const cleanPath = sanitizeZipEntryPath(rawName);
+    if (!cleanPath) continue;
+
+    if (isDirectory) {
+      entries.push({ path: cleanPath, data: new Uint8Array(0), isDirectory: true });
+      continue;
+    }
+
+    if (uncompressedSize > maxSingleBytes) {
+      throw new Error(`ZIP 内单个文件过大（${cleanPath}），上限为 ${Math.round(maxSingleBytes / 1024 / 1024)} MB`);
+    }
+    cumulativeUncompressed += uncompressedSize;
+    if (cumulativeUncompressed > maxTotalBytes) {
+      throw new Error(`ZIP 解压总大小超过上限（${Math.round(maxTotalBytes / 1024 / 1024)} MB）`);
+    }
+
+    if (
+      localHeaderOffset + 30 > bytes.byteLength ||
+      dv.getUint32(localHeaderOffset, true) !== 0x04034b50
+    ) {
+      throw new Error(`ZIP 本地文件头损坏: ${cleanPath}`);
+    }
+
+    const localNameLen = dv.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = dv.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+
+    if (dataEnd > bytes.byteLength) {
+      throw new Error(`ZIP 文件数据截断: ${cleanPath}`);
+    }
+
+    const rawSlice = bytes.subarray(dataStart, dataEnd);
+    let data: Uint8Array;
+    if (method === 0) {
+      data = rawSlice.slice();
+    } else if (method === 8) {
+      data = await inflateRawWithLimit(rawSlice, maxSingleBytes);
+    } else {
+      throw new Error(`不支持的 ZIP 压缩算法 (${method}): ${cleanPath}`);
+    }
+
+    if (crc32(data) !== expectedCrc) {
+      throw new Error(`ZIP 文件 CRC-32 校验失败: ${cleanPath}`);
+    }
+
+    entries.push({ path: cleanPath, data, isDirectory: false });
+  }
+
+  return entries;
+}

@@ -386,7 +386,9 @@ export function renderPasswordGateHtml(
   siteName: string,
   errorMsg?: string,
   redirectPath?: string,
+  turnstileSiteKey?: string | null,
 ): string {
+  const cleanSiteKey = turnstileSiteKey?.trim() || '';
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -394,6 +396,7 @@ export function renderPasswordGateHtml(
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <title>需要访问密码 | ${escapeHtml(siteName)}</title>
+  ${cleanSiteKey ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>' : ''}
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f8f9fa; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111827; }
     .card { width: min(400px, 92vw); background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 28px; box-shadow: 0 8px 30px rgba(0,0,0,0.06); }
@@ -402,6 +405,7 @@ export function renderPasswordGateHtml(
     input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; margin-bottom: 12px; }
     button { width: 100%; padding: 10px 14px; background: #111827; color: #fff; border: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer; }
     .err { color: #dc2626; font-size: 13px; margin-bottom: 12px; }
+    .ts-wrap { margin-bottom: 12px; }
   </style>
 </head>
 <body>
@@ -411,6 +415,7 @@ export function renderPasswordGateHtml(
     ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ''}
     ${redirectPath ? `<input type="hidden" name="redirect" value="${escapeHtml(redirectPath)}" />` : ''}
     <input type="password" name="password" placeholder="请输入访问密码" required autofocus />
+    ${cleanSiteKey ? `<div class="ts-wrap"><div class="cf-turnstile" data-sitekey="${escapeHtml(cleanSiteKey)}"></div></div>` : ''}
     <button type="submit">解锁阅读</button>
   </form>
 </body>

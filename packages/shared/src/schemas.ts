@@ -79,11 +79,31 @@ export const registerSchema = z.object({
   displayName: z.string().min(1).max(64).trim().optional(),
   timezone: timeZoneSchema.optional(),
   inviteCode: z.string().max(64).trim().optional(),
+  turnstileToken: z.string().max(4096).optional(),
 });
 
 export const loginSchema = z.object({
   email: z.string().email('请输入有效邮箱').toLowerCase().trim(),
   password: z.string().min(1, '请输入密码'),
+  turnstileToken: z.string().max(4096).optional(),
+});
+
+export const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128).optional(),
+  newPassword: z.string().min(8, '新密码至少 8 位').max(128),
+  revokeOtherSessions: z.boolean().default(true),
+});
+
+export const forgotPasswordSchema = z.object({
+  email: z.string().email('请输入有效邮箱').toLowerCase().trim(),
+  turnstileToken: z.string().max(4096).optional(),
+});
+
+export const resetPasswordSchema = z.object({
+  email: z.string().email('请输入有效邮箱').toLowerCase().trim(),
+  code: z.string().trim().min(6, '请输入 6 位验证码').max(16),
+  newPassword: z.string().min(8, '新密码至少 8 位').max(128),
+  turnstileToken: z.string().max(4096).optional(),
 });
 
 export const refreshTokenSchema = z.object({
@@ -95,12 +115,23 @@ export const updateProfileSchema = z.object({
   timezone: timeZoneSchema.optional(),
   quietHours: quietHoursSchema.nullable().optional(),
   autoRevisionEnabled: z.boolean().optional(),
+  workspaceName: z.string().min(1, '工作区名称不能为空').max(64).trim().optional(),
+  workspaceIcon: z.string().max(16).nullable().optional(),
 });
 
 export const createInviteSchema = z.object({
   count: z.number().int().min(1).max(20).default(1),
   note: z.string().max(120).trim().optional(),
   expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+});
+
+export const adminUpdateUserSchema = z.object({
+  role: userRoleSchema.optional(),
+  disabled: z.boolean().optional(),
+});
+
+export const adminResetPasswordSchema = z.object({
+  newPassword: z.string().min(8, '密码至少 8 位').max(128).optional(),
 });
 
 export interface LinkedAccountInfo {
@@ -113,6 +144,19 @@ export interface LinkedAccountInfo {
 export interface AuthStatusResponse {
   initialized: boolean;
   githubEnabled: boolean;
+  emailResetEnabled: boolean;
+  turnstileSiteKey: string | null;
+}
+
+export interface SessionItem {
+  id: string;
+  deviceId: string | null;
+  userAgent: string | null;
+  ipAddress: string | null;
+  createdAt: number;
+  lastUsedAt: number | null;
+  expiresAt: number;
+  isCurrent: boolean;
 }
 
 export interface InviteCodeItem {
@@ -135,6 +179,7 @@ export interface AdminUserItem {
   email: string | null;
   displayName: string;
   role: UserRole;
+  disabledAt: number | null;
   createdAt: number;
 }
 
@@ -154,6 +199,7 @@ export interface UserProfile {
   calendarFeedUrl: string | null;
   workspaceId: string;
   workspaceName: string;
+  workspaceIcon: string | null;
 }
 
 // ==================== Document Schemas ====================
@@ -178,7 +224,47 @@ export const updateDocumentSchema = z.object({
   isFavorite: z.boolean().optional(),
   isArchived: z.boolean().optional(),
   version: z.number().int().positive(),
+  forceOverwrite: z.boolean().optional(),
 });
+
+export const importMarkdownSchema = z.object({
+  parentId: z.string().uuid().nullable().optional(),
+  files: z
+    .array(
+      z.object({
+        filename: z.string().min(1).max(240),
+        contentMd: z.string().max(2_000_000),
+      }),
+    )
+    .min(1, '请至少选择一个 Markdown 文件')
+    .max(100, '单次最多导入 100 篇文档'),
+});
+
+export interface ImportResult {
+  importedDocs: number;
+  importedAssets: number;
+  deduplicatedAssets: number;
+  skippedEntries: number;
+  rootDocIds: string[];
+}
+
+export interface AssetListItem {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
+  createdAt: number;
+  isReferenced: boolean;
+  refCount: number;
+}
+
+export interface AssetStorageSummary {
+  totalCount: number;
+  totalBytes: number;
+  orphanCount: number;
+  orphanBytes: number;
+}
 
 export const moveDocumentSchema = z.object({
   parentId: z.string().uuid().nullable(),

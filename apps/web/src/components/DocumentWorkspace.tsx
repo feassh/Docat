@@ -12,12 +12,15 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  CopyPlus,
   Globe,
   History,
   Link2,
   Loader2,
   Menu,
   Plus,
+  RefreshCw,
+  ShieldAlert,
   Star,
   Tag,
   Trash2,
@@ -80,7 +83,18 @@ export function DocumentWorkspace({
 
   const versionRef = useRef<number>(1);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingRef = useRef<{ title: string; icon: string; contentMd: string; tags: string[] } | null>(null);
+  const pendingRef = useRef<{
+    docId: string;
+    title: string;
+    icon: string;
+    contentMd: string;
+    tags: string[];
+  } | null>(null);
+  const onTreeMutatedRef = useRef(onTreeMutated);
+  onTreeMutatedRef.current = onTreeMutated;
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
+  const [resolvingConflict, setResolvingConflict] = useState(false);
 
   // Extract headings from current Markdown for inline blockAnchor reminder selection
   const headingAnchors = useMemo(() => {
@@ -126,48 +140,125 @@ export function DocumentWorkspace({
     }
   }, [docId]);
 
-  useEffect(() => {
-    void loadDoc();
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-  }, [loadDoc]);
-
   const flushSave = useCallback(
-    async (payload: { title: string; icon: string; contentMd: string; tags: string[] }) => {
-      setSaveState('saving');
-      setErrorMsg(null);
+    async (
+      payload: { docId: string; title: string; icon: string; contentMd: string; tags: string[] },
+      options: { forceOverwrite?: boolean; keepalive?: boolean; isActiveDoc?: boolean } = {},
+    ) => {
+      const isActive = options.isActiveDoc ?? payload.docId === docId;
+      if (isActive) {
+        setSaveState('saving');
+        setErrorMsg(null);
+      }
       try {
-        const updated = await api.updateDocument(docId, {
+        const body = {
           title: payload.title.trim() || '未命名文档',
           icon: payload.icon,
           contentMd: payload.contentMd,
           tags: payload.tags,
           version: versionRef.current,
+          ...(options.forceOverwrite ? { forceOverwrite: true } : {}),
+        };
+        const byteSize = new TextEncoder().encode(JSON.stringify(body)).byteLength;
+        const updated = await api.updateDocument(payload.docId, body, {
+          keepalive: Boolean(options.keepalive && byteSize < 55_000),
         });
-        versionRef.current = updated.version;
-        setDoc(updated);
-        setSaveState('saved');
-        onTreeMutated();
-        // Refresh outgoing/backlinks after save
-        api.getBacklinks(docId).then((res) => {
-          setBacklinks(res.backlinks);
-          setOutgoingLinks(res.outgoingLinks);
-        }).catch(() => {});
+        if (isActive) {
+          versionRef.current = updated.version;
+          setDoc(updated);
+          setSaveState('saved');
+          // Refresh outgoing/backlinks after save
+          api
+            .getBacklinks(payload.docId)
+            .then((res) => {
+              setBacklinks(res.backlinks);
+              setOutgoingLinks(res.outgoingLinks);
+            })
+            .catch(() => {});
+        }
+        onTreeMutatedRef.current();
       } catch (err) {
-        if (err instanceof ApiClientError && err.code === 'DOC_VERSION_CONFLICT') {
-          setSaveState('conflict');
-        } else {
-          setSaveState('error');
-          setErrorMsg(err instanceof ApiClientError ? err.message : '保存失败');
+        if (isActive) {
+          if (err instanceof ApiClientError && err.code === 'DOC_VERSION_CONFLICT') {
+            setSaveState('conflict');
+          } else {
+            setSaveState('error');
+            setErrorMsg(err instanceof ApiClientError ? err.message : '保存失败');
+          }
         }
       }
     },
-    [docId, onTreeMutated],
+    [docId],
   );
 
+  const flushSaveRef = useRef(flushSave);
+  flushSaveRef.current = flushSave;
+
+  // Flush any pending unsaved edits cleanly before switching documents or unmounting!
+  useEffect(() => {
+    void loadDoc();
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingRef.current) {
+        const outgoing = pendingRef.current;
+        pendingRef.current = null;
+        void flushSaveRef.current(outgoing, { keepalive: true, isActiveDoc: false });
+      }
+    };
+  }, [loadDoc]);
+
+  // Warn before closing or refreshing the browser tab if edits are unsaved or conflicted
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (
+        pendingRef.current ||
+        saveStateRef.current === 'dirty' ||
+        saveStateRef.current === 'saving' ||
+        saveStateRef.current === 'conflict' ||
+        saveStateRef.current === 'error'
+      ) {
+        if (pendingRef.current) {
+          const outgoing = pendingRef.current;
+          pendingRef.current = null;
+          if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          void flushSaveRef.current(outgoing, { keepalive: true, isActiveDoc: false });
+        }
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  // Ctrl+S / Cmd+S immediate save shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        if (pendingRef.current) {
+          const p = pendingRef.current;
+          pendingRef.current = null;
+          void flushSaveRef.current(p);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   function scheduleSave(next: { title: string; icon: string; contentMd: string; tags: string[] }) {
-    pendingRef.current = next;
+    pendingRef.current = { docId, ...next };
     setSaveState('dirty');
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
@@ -177,6 +268,64 @@ export function DocumentWorkspace({
         void flushSave(p);
       }
     }, 1000);
+  }
+
+  async function handleSaveConflictCopy() {
+    if (!doc) return;
+    setResolvingConflict(true);
+    try {
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const copyTitle = `${(title || doc.title || '未命名文档').trim()} - 冲突副本 ${stamp}`;
+      const created = await api.createDocument({
+        parentId: doc.parentId,
+        title: copyTitle,
+        icon: icon || doc.icon || '📄',
+        contentMd,
+        tags,
+      });
+      pendingRef.current = null;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      setSaveState('saved');
+      onTreeMutated();
+      onOpenDoc(created.id);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : '创建冲突副本失败');
+    } finally {
+      setResolvingConflict(false);
+    }
+  }
+
+  async function handleForceOverwriteConflict() {
+    if (!doc) return;
+    setResolvingConflict(true);
+    try {
+      pendingRef.current = null;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      await flushSave(
+        { docId: doc.id, title, icon, contentMd, tags },
+        { forceOverwrite: true, isActiveDoc: true },
+      );
+    } finally {
+      setResolvingConflict(false);
+    }
+  }
+
+  async function handleDiscardAndReload() {
+    if (!confirm('放弃本地未保存修改并重新加载云端最新版本，确认继续？')) return;
+    pendingRef.current = null;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    await loadDoc();
   }
 
   function handleAddTag() {
@@ -199,22 +348,44 @@ export function DocumentWorkspace({
 
   async function handleToggleFavorite() {
     if (!doc) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingRef.current;
+    pendingRef.current = null;
     try {
       const updated = await api.updateDocument(doc.id, {
+        ...(pending
+          ? {
+              title: pending.title.trim() || '未命名文档',
+              icon: pending.icon,
+              contentMd: pending.contentMd,
+              tags: pending.tags,
+            }
+          : {}),
         isFavorite: !doc.isFavorite,
         version: versionRef.current,
       });
       versionRef.current = updated.version;
       setDoc(updated);
+      setSaveState('saved');
       onTreeMutated();
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err instanceof ApiClientError && err.code === 'DOC_VERSION_CONFLICT') {
+        setSaveState('conflict');
+      }
     }
   }
 
   async function handleDelete() {
     if (!doc) return;
-    if (!confirm(`确定将「${doc.title}」移入回收站吗？`)) return;
+    if (!confirm(`确定将「${doc.title}」（及其所有子文档）移入回收站吗？`)) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingRef.current = null;
     await api.deleteDocument(doc.id, false);
     onDocDeleted(doc.id);
   }
@@ -323,14 +494,20 @@ export function DocumentWorkspace({
             </span>
           )}
           {saveState === 'conflict' && (
+            <span className="inline-flex items-center gap-1 text-red-600 font-medium shrink-0">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">检测到版本冲突</span>
+              <span className="sm:hidden">冲突</span>
+            </span>
+          )}
+          {saveState === 'error' && (
             <button
               type="button"
-              onClick={() => void loadDoc()}
+              onClick={() => void flushSave({ docId: doc.id, title, icon, contentMd, tags })}
               className="inline-flex items-center gap-1 text-red-600 font-medium underline shrink-0 cursor-pointer"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">检测到其他端更新，点此刷新</span>
-              <span className="sm:hidden">冲突刷新</span>
+              <span>保存失败，点此重试</span>
             </button>
           )}
         </div>
@@ -398,6 +575,50 @@ export function DocumentWorkspace({
       {/* Main Editor Canvas */}
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-4 sm:px-8 lg:px-10 py-5 sm:py-10">
+          {/* Optimistic Lock Conflict Resolution Panel (Zero Data Loss) */}
+          {saveState === 'conflict' && (
+            <div className="mb-6 rounded-2xl border border-red-300 dark:border-red-900 bg-red-50/80 dark:bg-red-950/35 p-4 space-y-3">
+              <div className="flex items-start gap-2.5 text-red-800 dark:text-red-200">
+                <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5" />
+                <div className="text-xs leading-relaxed space-y-1">
+                  <div className="font-semibold text-sm">检测到文档在其他设备或标签页已被更新</div>
+                  <p className="opacity-90">
+                    为防止覆盖他人或另一端的修改，当前编辑已暂停自动同步。请选择安全处理方式（不会丢失你已输入的文字）：
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pl-7">
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => void handleSaveConflictCopy()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  <CopyPlus className="w-3.5 h-3.5" />
+                  另存为冲突副本（推荐）
+                </button>
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => void handleForceOverwriteConflict()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-neutral-900 text-red-700 dark:text-red-300 text-xs font-medium hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  强制覆盖（自动先备份线上版到历史）
+                </button>
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => void handleDiscardAndReload()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  放弃本地修改并刷新
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Quick Inline Reminder Drawer */}
           {reminderFormOpen && (
             <div className="mb-6 rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-3">

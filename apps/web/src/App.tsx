@@ -367,11 +367,19 @@ export function App() {
         {activeTab === 'settings' && (
           <SettingsView
             user={user}
+            tree={tree}
             channels={channels}
             activeSection={settingsSection}
             onSelectSection={(sec) => navigate({ tab: 'settings', docId: null, settingsSection: sec })}
             onUpdated={(u) => setUser(u)}
             onChannelsChanged={() => void loadWorkspaceData()}
+            onDocumentsImported={async (firstDocId) => {
+              await loadWorkspaceData();
+              if (firstDocId) {
+                navigate({ tab: 'doc', docId: firstDocId, settingsSection: 'general' });
+              }
+            }}
+            onForceLogout={() => void handleLogout()}
           />
         )}
 

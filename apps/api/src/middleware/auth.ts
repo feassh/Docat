@@ -6,6 +6,7 @@ import { getCookie } from 'hono/cookie';
 import type { AppEnv, AuthContext } from '../env.js';
 import { verifyAccessToken } from '../lib/crypto.js';
 import { AppError } from '../lib/response.js';
+import { getJwtSecret } from '../lib/security.js';
 
 export const ACCESS_COOKIE_NAME = 'docat_access_token';
 export const REFRESH_COOKIE_NAME = 'docat_refresh_token';
@@ -31,16 +32,29 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     throw new AppError(401, ErrorCodes.UNAUTHORIZED, '请先登录');
   }
 
-  const secret = c.env.JWT_SECRET || 'dev-jwt-secret-please-change-in-production-32bytes';
+  const secret = getJwtSecret(c.env);
   const payload = await verifyAccessToken(token, secret);
   if (!payload) {
     throw new AppError(401, ErrorCodes.UNAUTHORIZED, '登录凭证无效或已过期');
   }
 
+  // Verify account is still active so admin disables/deletions take effect immediately
+  const db = createDb(c.env.DB);
+  const userRow = await db.query.users.findFirst({
+    where: eq(users.id, payload.sub),
+    columns: { id: true, role: true, disabledAt: true },
+  });
+  if (!userRow) {
+    throw new AppError(401, ErrorCodes.UNAUTHORIZED, '账号不存在或已被移除');
+  }
+  if (userRow.disabledAt !== null) {
+    throw new AppError(403, ErrorCodes.FORBIDDEN, '该账号已被管理员禁用，请联系管理员');
+  }
+
   c.set('auth', {
     userId: payload.sub,
     workspaceId: payload.wid,
-    role: payload.role === 'admin' ? 'admin' : 'user',
+    role: userRow.role === 'admin' ? 'admin' : 'user',
     clientType,
   });
 

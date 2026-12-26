@@ -12,3 +12,7 @@ EMAIL_FROM="Docat <noreply@docat.app>"
 GITHUB_CLIENT_ID=""
 GITHUB_CLIENT_SECRET=""
 GITHUB_REDIRECT_URI="http://localhost:8787/api/v1/auth/oauth/github/callback"
+
+# 可选：用于登录 / 注册 / 密码找回的 Cloudflare Turnstile 人机校验
+TURNSTILE_SITE_KEY=""
+TURNSTILE_SECRET_KEY=""

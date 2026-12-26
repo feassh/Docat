@@ -1,6 +1,8 @@
 import type {
   AdminUserItem,
   ApiResponse,
+  AssetListItem,
+  AssetStorageSummary,
   AuthStatusResponse,
   BacklinkItem,
   ChannelSummary,
@@ -9,9 +11,11 @@ import type {
   DocumentDetail,
   DocumentRevisionItem,
   DocumentTreeNode,
+  ImportResult,
   InviteCodeItem,
   PublishInfo,
   ReminderItem,
+  SessionItem,
   SubscriptionAnalytics,
   SubscriptionDeliveryLogItem,
   SubscriptionItem,
@@ -96,6 +100,8 @@ export const api = {
     timezone?: string;
     quietHours?: { enabled: boolean; start: string; end: string; behavior: 'defer' | 'mute' } | null;
     autoRevisionEnabled?: boolean;
+    workspaceName?: string;
+    workspaceIcon?: string | null;
   }) => request<UserProfile>('/api/v1/auth/me', { method: 'PATCH', body: JSON.stringify(body) }),
   register: (body: {
     email: string;
@@ -103,16 +109,52 @@ export const api = {
     displayName?: string;
     timezone?: string;
     inviteCode?: string;
+    turnstileToken?: string;
   }) =>
     request<{ user: UserProfile }>('/api/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  login: (body: { email: string; password: string }) =>
+  login: (body: { email: string; password: string; turnstileToken?: string }) =>
     request<{ user: UserProfile }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  changePassword: (body: {
+    currentPassword?: string;
+    newPassword: string;
+    revokeOtherSessions?: boolean;
+  }) =>
+    request<{ changed: boolean; revokedSessions: number }>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  forgotPassword: (body: { email: string; turnstileToken?: string }) =>
+    request<{ sent: boolean; message: string }>('/api/v1/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  resetPassword: (body: {
+    email: string;
+    code: string;
+    newPassword: string;
+    turnstileToken?: string;
+  }) =>
+    request<{ reset: boolean }>('/api/v1/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getSessions: () => request<{ items: SessionItem[] }>('/api/v1/auth/sessions'),
+  revokeSession: (id: string) =>
+    request<{ revoked: boolean; id: string; revokedCurrent: boolean }>(
+      `/api/v1/auth/sessions/${id}`,
+      { method: 'DELETE' },
+    ),
+  revokeOtherSessions: (includeAll = false) =>
+    request<{ revokedCount: number; includeAll: boolean }>(
+      `/api/v1/auth/sessions/revoke-others${includeAll ? '?all=true' : ''}`,
+      { method: 'POST' },
+    ),
   unbindGithub: () => request<UserProfile>('/api/v1/auth/oauth/github', { method: 'DELETE' }),
   githubLoginUrl: () => `${API_BASE}/api/v1/auth/oauth/github`,
   githubBindUrl: () => `${API_BASE}/api/v1/auth/oauth/github/bind`,
@@ -130,6 +172,18 @@ export const api = {
   revokeAdminInvite: (id: string) =>
     request<{ revoked: boolean; id: string }>(`/api/v1/admin/invites/${id}`, { method: 'DELETE' }),
   getAdminUsers: () => request<{ items: AdminUserItem[] }>('/api/v1/admin/users'),
+  adminUpdateUser: (id: string, body: { role?: 'admin' | 'user'; disabled?: boolean }) =>
+    request<AdminUserItem>(`/api/v1/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  adminResetUserPassword: (id: string, body: { newPassword?: string } = {}) =>
+    request<{ userId: string; temporaryPassword: string }>(
+      `/api/v1/admin/users/${id}/reset-password`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  adminDeleteUser: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/admin/users/${id}`, { method: 'DELETE' }),
 
   // Documents
   getTree: () => request<{ items: DocumentTreeNode[] }>('/api/v1/documents/tree'),
@@ -155,8 +209,27 @@ export const api = {
       method: 'DELETE',
     }),
   exportWorkspaceZipUrl: () => `${API_BASE}/api/v1/documents/export/zip`,
+  importMarkdownFiles: (files: File[], parentId?: string | null) => {
+    const form = new FormData();
+    if (parentId) form.append('parentId', parentId);
+    for (const f of files) form.append('files', f);
+    return request<ImportResult>('/api/v1/documents/import/markdown', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  importZipArchive: (file: File, parentId?: string | null) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (parentId) form.append('parentId', parentId);
+    return request<ImportResult>('/api/v1/documents/import/zip', {
+      method: 'POST',
+      body: form,
+    });
+  },
   getTrash: () =>
     request<{
+      retentionDays: number;
       items: Array<{
         id: string;
         parentId: string | null;
@@ -164,13 +237,20 @@ export const api = {
         icon: string | null;
         deletedAt: number;
         updatedAt: number;
+        daysRemaining: number;
       }>;
     }>('/api/v1/documents/trash'),
+  emptyTrash: () =>
+    request<{ purgedDocs: number; deletedAssets: number; freedBytes: number }>(
+      '/api/v1/documents/trash',
+      { method: 'DELETE' },
+    ),
   createDocument: (body: {
     parentId?: string | null;
     title?: string;
     icon?: string | null;
     contentMd?: string;
+    tags?: string[];
   }) => request<DocumentDetail>('/api/v1/documents', { method: 'POST', body: JSON.stringify(body) }),
   getDocument: (id: string) => request<DocumentDetail>(`/api/v1/documents/${id}`),
   updateDocument: (
@@ -182,11 +262,14 @@ export const api = {
       tags?: string[];
       isFavorite?: boolean;
       version: number;
+      forceOverwrite?: boolean;
     },
+    opts?: { keepalive?: boolean },
   ) =>
     request<DocumentDetail>(`/api/v1/documents/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+      keepalive: opts?.keepalive,
     }),
   moveDocument: (
     id: string,
@@ -201,14 +284,15 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body) },
     ),
   deleteDocument: (id: string, permanent = false) =>
-    request<{ deleted: boolean; permanent: boolean }>(
+    request<{ deleted: boolean; permanent: boolean; affectedCount?: number }>(
       `/api/v1/documents/${id}${permanent ? '?permanent=true' : ''}`,
       { method: 'DELETE' },
     ),
   restoreDocument: (id: string) =>
-    request<{ restored: boolean; id: string }>(`/api/v1/documents/${id}/restore`, {
-      method: 'POST',
-    }),
+    request<{ restored: boolean; id: string; restoredCount?: number }>(
+      `/api/v1/documents/${id}/restore`,
+      { method: 'POST' },
+    ),
   searchDocuments: (q: string, tag?: string) => {
     const sp = new URLSearchParams();
     if (q) sp.set('q', q);
@@ -228,6 +312,17 @@ export const api = {
   },
 
   // Assets (R2)
+  getAssets: () =>
+    request<{ items: AssetListItem[]; summary: AssetStorageSummary }>('/api/v1/assets'),
+  deleteAsset: (id: string, force = false) =>
+    request<{ deleted: boolean; id: string; freedBytes: number }>(
+      `/api/v1/assets/${id}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  cleanupOrphanAssets: () =>
+    request<{ deletedAssets: number; freedBytes: number }>('/api/v1/assets/cleanup-orphans', {
+      method: 'POST',
+    }),
   uploadAsset: (file: File) => {
     const form = new FormData();
     form.append('file', file);

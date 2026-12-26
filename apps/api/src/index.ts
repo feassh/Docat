@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { AppEnv, Env } from './env.js';
 import { handleNotifyQueue } from './jobs/consumer.js';
+import { runDailyGarbageCollection } from './jobs/gc.js';
 import { runScheduledReminders } from './jobs/scheduler.js';
 import { runScheduledSubscriptions } from './jobs/subscription-scheduler.js';
 import { fail, handleAppError, ok } from './lib/response.js';
@@ -81,13 +82,26 @@ const app = createApiApp();
 export default {
   fetch: app.fetch,
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    const nowMs = controller.scheduledTime || Date.now();
+    const utcDate = new Date(nowMs);
+    const shouldRunDailyGc = utcDate.getUTCHours() === 3 && utcDate.getUTCMinutes() === 0;
+
     ctx.waitUntil(
-      Promise.all([runScheduledReminders(env), runScheduledSubscriptions(env)]).then(
-        ([remSummary, subSummary]) => {
-          console.info('[Docat Cron]', JSON.stringify({ reminders: remSummary, subscriptions: subSummary }));
-        },
-      ),
+      Promise.all([
+        runScheduledReminders(env, nowMs),
+        runScheduledSubscriptions(env, nowMs),
+        shouldRunDailyGc ? runDailyGarbageCollection(env, nowMs) : Promise.resolve(null),
+      ]).then(([remSummary, subSummary, gcSummary]) => {
+        console.info(
+          '[Docat Cron]',
+          JSON.stringify({
+            reminders: remSummary,
+            subscriptions: subSummary,
+            ...(gcSummary ? { gc: gcSummary } : {}),
+          }),
+        );
+      }),
     );
   },
 

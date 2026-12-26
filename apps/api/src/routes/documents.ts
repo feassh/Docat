@@ -18,20 +18,30 @@ import {
   createZipArchive,
   generateId,
   generateKeyBetween,
+  importMarkdownSchema,
   moveDocumentSchema,
+  parseMarkdownFrontmatter,
+  parseZipArchive,
   updateDocumentSchema,
   type BacklinkItem,
   type DocumentDetail,
   type DocumentRevisionItem,
   type DocumentTreeNode,
+  type ImportResult,
   type TagSummary,
   type ZipEntryInput,
 } from '@docat/shared';
 import { and, asc, desc, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AppEnv, Env } from '../env.js';
+import {
+  TRASH_RETENTION_DAYS,
+  cleanupOrphanAssets,
+  permanentlyDeleteDocuments,
+} from '../jobs/gc.js';
 import { AppError, ok, parseJsonBody } from '../lib/response.js';
 import { getAuth, requireAuth } from '../middleware/auth.js';
+import { uploadAssetBytes } from './assets.js';
 import {
   formatPublishInfo,
   loadDocumentContentMd,
@@ -41,6 +51,126 @@ import {
 
 const D1_CONTENT_BYTE_LIMIT = 256 * 1024; // 256 KB threshold -> offload larger docs to R2
 const AUTO_REVISION_WINDOW_MS = 10 * 60 * 1000; // 10 minutes between auto snapshots
+const MAX_ZIP_IMPORT_BYTES = 50 * 1024 * 1024; // 50 MB max ZIP import
+
+const ASSET_EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+};
+
+function getFileExt(path: string): string {
+  const base = path.split('/').pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+}
+
+function stripFileExt(filename: string): string {
+  const base = filename.split('/').pop() ?? filename;
+  return base.replace(/\.(md|markdown|txt)$/i, '').trim();
+}
+
+function deriveDocTitle(filename: string, frontmatterTitle: string | undefined, body: string): string {
+  if (frontmatterTitle && frontmatterTitle.trim()) {
+    return frontmatterTitle.trim().slice(0, 200);
+  }
+  const fromName = stripFileExt(filename);
+  if (fromName && fromName.toLowerCase() !== 'index' && fromName.toLowerCase() !== 'readme') {
+    return fromName.slice(0, 200);
+  }
+  const h1 = /^#\s+(.+)$/m.exec(body);
+  if (h1 && h1[1]) {
+    return h1[1].trim().slice(0, 200);
+  }
+  return (fromName || '导入文档').slice(0, 200);
+}
+
+function resolveRelativeZipPath(mdPath: string, rawRef: string): string | null {
+  const trimmed = rawRef.trim().replace(/^<|>$/g, '');
+  if (
+    !trimmed ||
+    /^(?:https?:|mailto:|data:|docat-asset:|\/api\/v1\/assets\/|#)/i.test(trimmed)
+  ) {
+    return null;
+  }
+  const cleanRef = trimmed.split(/[?#]/)[0] ?? '';
+  let decoded = cleanRef;
+  try {
+    decoded = decodeURIComponent(cleanRef);
+  } catch {
+    // keep raw if malformed percent encoding
+  }
+  const normalized = decoded.replace(/\\/g, '/');
+  const dirParts = mdPath.includes('/') ? mdPath.split('/').slice(0, -1) : [];
+  const rawParts = normalized.startsWith('/')
+    ? normalized.slice(1).split('/')
+    : [...dirParts, ...normalized.split('/')];
+
+  const resolved: string[] = [];
+  for (const part of rawParts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(part);
+    }
+  }
+  return resolved.length > 0 ? resolved.join('/') : null;
+}
+
+function rewriteImportedMarkdownAssets(
+  mdPath: string,
+  markdown: string,
+  assetByPath: Map<string, string>,
+  assetByBasename: Map<string, string>,
+): string {
+  const lookup = (ref: string): string | null => {
+    const resolved = resolveRelativeZipPath(mdPath, ref);
+    if (!resolved) return null;
+    const direct = assetByPath.get(resolved.toLowerCase());
+    if (direct) return direct;
+    const rawNorm = ref.replace(/\\/g, '/').replace(/^\.?\/+/, '').split(/[?#]/)[0] ?? '';
+    const byRaw = assetByPath.get(rawNorm.toLowerCase());
+    if (byRaw) return byRaw;
+    const base = resolved.split('/').pop()?.toLowerCase();
+    return base ? (assetByBasename.get(base) ?? null) : null;
+  };
+
+  // 1. Rewrite Obsidian asset embeds: ![[filename.png]] or ![[folder/pic.png|400]]
+  let output = markdown.replace(
+    /!\[\[([^[\]|]+?)(?:\|([^[\]]+))?\]\]/g,
+    (full, target: string, alias?: string) => {
+      const assetId = lookup(target.trim());
+      if (!assetId) return full;
+      const alt = (alias ?? target.split('/').pop() ?? '').replace(/[\[\]]/g, '').trim();
+      return `![${alt}](docat-asset://${assetId})`;
+    },
+  );
+
+  // 2. Rewrite standard Markdown images & links referencing bundled assets
+  output = output.replace(
+    /(!?\[[^\]]*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/g,
+    (full, prefix: string, href: string, suffix: string) => {
+      const assetId = lookup(href);
+      if (!assetId) return full;
+      return `${prefix}docat-asset://${assetId}${suffix}`;
+    },
+  );
+
+  return output;
+}
+
+function isIgnoredZipEntry(path: string): boolean {
+  const segments = path.split('/');
+  if (segments.some((s) => s === '__MACOSX' || s === '.git' || s === '.obsidian')) return true;
+  const base = (segments[segments.length - 1] ?? '').toLowerCase();
+  return base === '.ds_store' || base === 'thumbs.db' || base === 'manifest.json';
+}
 
 function safeFileSegment(name: string): string {
   return (
@@ -219,10 +349,12 @@ documentRoutes.get('/tags', async (c) => {
   return ok(c, { items });
 });
 
-// 3. Trash list
+// 3. Trash list & Empty Trash
 documentRoutes.get('/trash', async (c) => {
   const { workspaceId } = getAuth(c);
   const db = createDb(c.env.DB);
+  const now = Date.now();
+  const retentionMs = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
   const rows = await db
     .select({
@@ -237,7 +369,497 @@ documentRoutes.get('/trash', async (c) => {
     .where(and(eq(documents.workspaceId, workspaceId), isNotNull(documents.deletedAt)))
     .orderBy(desc(documents.deletedAt));
 
-  return ok(c, { items: rows });
+  return ok(c, {
+    retentionDays: TRASH_RETENTION_DAYS,
+    items: rows.map((r) => ({
+      ...r,
+      daysRemaining: r.deletedAt
+        ? Math.max(0, Math.ceil((r.deletedAt + retentionMs - now) / (24 * 60 * 60 * 1000)))
+        : TRASH_RETENTION_DAYS,
+    })),
+  });
+});
+
+documentRoutes.delete('/trash', async (c) => {
+  const { workspaceId } = getAuth(c);
+  const db = createDb(c.env.DB);
+
+  const trashed = await db
+    .select({ id: documents.id, contentR2Key: documents.contentR2Key })
+    .from(documents)
+    .where(and(eq(documents.workspaceId, workspaceId), isNotNull(documents.deletedAt)));
+
+  const purgedDocs = await permanentlyDeleteDocuments(c.env, trashed);
+  const orphanCleanup = await cleanupOrphanAssets(c.env, { workspaceId, minAgeMs: 0 });
+
+  return ok(c, {
+    purgedDocs,
+    deletedAssets: orphanCleanup.deletedAssets,
+    freedBytes: orphanCleanup.freedBytes,
+  });
+});
+
+// 3b. Import Markdown file(s) (supports JSON body or multipart/form-data)
+documentRoutes.post('/import/markdown', async (c) => {
+  const { userId, workspaceId } = getAuth(c);
+  const db = createDb(c.env.DB);
+  const contentType = c.req.header('Content-Type') ?? '';
+
+  let parentId: string | null = null;
+  let files: Array<{ filename: string; contentMd: string }> = [];
+
+  if (contentType.includes('multipart/form-data')) {
+    const form = await c.req.formData();
+    const rawParent = form.get('parentId');
+    if (typeof rawParent === 'string' && rawParent.trim()) {
+      parentId = rawParent.trim();
+    }
+    const entries = [...form.getAll('files'), ...form.getAll('file')];
+    for (const entry of entries) {
+      if (entry && typeof entry !== 'string') {
+        const f = entry as File;
+        if (f.size > 2_000_000) {
+          throw new AppError(400, ErrorCodes.BAD_REQUEST, `文件「${f.name}」超过 2 MB 上限`);
+        }
+        files.push({ filename: f.name || 'imported.md', contentMd: await f.text() });
+      }
+    }
+    if (files.length === 0) {
+      throw new AppError(400, ErrorCodes.BAD_REQUEST, '请至少上传一个 .md 文件');
+    }
+    if (files.length > 100) {
+      throw new AppError(400, ErrorCodes.BAD_REQUEST, '单次最多导入 100 篇 Markdown 文档');
+    }
+  } else {
+    const input = await parseJsonBody(c, importMarkdownSchema);
+    parentId = input.parentId ?? null;
+    files = input.files;
+  }
+
+  if (parentId) {
+    const parent = await db.query.documents.findFirst({
+      where: and(
+        eq(documents.id, parentId),
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+      ),
+    });
+    if (!parent) {
+      throw new AppError(404, ErrorCodes.NOT_FOUND, '目标父文档不存在');
+    }
+  }
+
+  const existingSiblings = await db
+    .select({ sortOrder: documents.sortOrder })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+        parentId ? eq(documents.parentId, parentId) : isNull(documents.parentId),
+      ),
+    )
+    .orderBy(asc(documents.sortOrder));
+
+  let prevKey: string | null =
+    existingSiblings.length > 0 ? existingSiblings[existingSiblings.length - 1]!.sortOrder : null;
+
+  const now = Date.now();
+  const createdDocs: Array<{ id: string; wikiLinks: string[] }> = [];
+
+  for (const file of files) {
+    const fm = parseMarkdownFrontmatter(file.contentMd);
+    const title = deriveDocTitle(file.filename, fm.title, fm.body);
+    const body = fm.body;
+    const compiled = compileMarkdown(body);
+    const docId = generateId();
+    const sortOrder = generateKeyBetween(prevKey, null);
+    prevKey = sortOrder;
+
+    const byteSize = new TextEncoder().encode(body).byteLength;
+    let contentStorage: 'd1' | 'r2' = 'd1';
+    let storedMd: string | null = body;
+    let contentR2Key: string | null = null;
+    if (byteSize > D1_CONTENT_BYTE_LIMIT) {
+      contentStorage = 'r2';
+      storedMd = null;
+      contentR2Key = `docs/${workspaceId}/${docId}/latest.md`;
+      await c.env.BUCKET.put(contentR2Key, body, {
+        httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
+      });
+    }
+
+    const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+    await db.insert(documents).values({
+      id: docId,
+      workspaceId,
+      parentId,
+      title,
+      icon: fm.icon ?? '📄',
+      sortOrder,
+      contentStorage,
+      contentMd: storedMd,
+      contentR2Key,
+      excerpt: compiled.excerpt,
+      tagsJson: JSON.stringify(fm.tags),
+      isFavorite: 0,
+      isArchived: 0,
+      version: 1,
+      syncSeq,
+      createdBy: userId,
+      updatedBy: userId,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await upsertDocumentFts(c.env.DB, {
+      documentId: docId,
+      workspaceId,
+      title,
+      plainText: compiled.plainText,
+    });
+
+    createdDocs.push({ id: docId, wikiLinks: compiled.wikiLinks });
+  }
+
+  for (const item of createdDocs) {
+    if (item.wikiLinks.length > 0) {
+      await syncDocumentLinks(db, workspaceId, item.id, item.wikiLinks);
+    }
+  }
+
+  const result: ImportResult = {
+    importedDocs: createdDocs.length,
+    importedAssets: 0,
+    deduplicatedAssets: 0,
+    skippedEntries: 0,
+    rootDocIds: createdDocs.map((d) => d.id),
+  };
+
+  return ok(c, result, 201);
+});
+
+// 3c. Import ZIP Archive (supports Docat Export ZIP & Obsidian/Markdown Vault ZIP with assets)
+documentRoutes.post('/import/zip', async (c) => {
+  const { userId, workspaceId } = getAuth(c);
+  const db = createDb(c.env.DB);
+  const form = await c.req.formData();
+  const fileEntry = form.get('file');
+  const rawParent = form.get('parentId');
+  const baseParentId = typeof rawParent === 'string' && rawParent.trim() ? rawParent.trim() : null;
+
+  if (!fileEntry || typeof fileEntry === 'string') {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, '请通过 file 字段上传 .zip 压缩包');
+  }
+  const zipFile = fileEntry as File;
+  if (zipFile.size <= 0) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, '上传的 ZIP 文件不能为空');
+  }
+  if (zipFile.size > MAX_ZIP_IMPORT_BYTES) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, 'ZIP 压缩包大小不能超过 50 MB');
+  }
+
+  if (baseParentId) {
+    const parent = await db.query.documents.findFirst({
+      where: and(
+        eq(documents.id, baseParentId),
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+      ),
+    });
+    if (!parent) {
+      throw new AppError(404, ErrorCodes.NOT_FOUND, '目标父文档不存在');
+    }
+  }
+
+  let entries: Awaited<ReturnType<typeof parseZipArchive>>;
+  try {
+    entries = await parseZipArchive(await zipFile.arrayBuffer(), {
+      maxEntries: 800,
+      maxTotalUncompressedBytes: 80 * 1024 * 1024,
+      maxSingleEntryBytes: 15 * 1024 * 1024,
+    });
+  } catch (err) {
+    throw new AppError(
+      400,
+      ErrorCodes.BAD_REQUEST,
+      err instanceof Error ? err.message : 'ZIP 文件解析失败',
+    );
+  }
+
+  // Optional manifest order (when restoring a Docat export ZIP)
+  const manifestOrder = new Map<string, number>();
+  const manifestEntry = entries.find((e) => !e.isDirectory && e.path.toLowerCase() === 'manifest.json');
+  if (manifestEntry) {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(manifestEntry.data)) as {
+        documents?: Array<{ path?: string }>;
+      };
+      parsed.documents?.forEach((d, idx) => {
+        if (d.path) manifestOrder.set(d.path.toLowerCase(), idx);
+      });
+    } catch {
+      // ignore malformed manifest
+    }
+  }
+
+  const mdEntries: Array<{ path: string; data: Uint8Array }> = [];
+  const assetEntries: Array<{ path: string; data: Uint8Array; mimeType: string }> = [];
+  let skippedEntries = 0;
+
+  for (const entry of entries) {
+    if (entry.isDirectory || isIgnoredZipEntry(entry.path)) continue;
+    const ext = getFileExt(entry.path);
+    if (ext === 'md' || ext === 'markdown') {
+      mdEntries.push({ path: entry.path, data: entry.data });
+    } else if (ASSET_EXT_TO_MIME[ext]) {
+      assetEntries.push({ path: entry.path, data: entry.data, mimeType: ASSET_EXT_TO_MIME[ext]! });
+    } else {
+      skippedEntries++;
+    }
+  }
+
+  if (mdEntries.length === 0) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, 'ZIP 压缩包中未找到任何 .md 文档');
+  }
+  if (mdEntries.length > 300) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, '单次 ZIP 导入最多支持 300 篇 Markdown 文档');
+  }
+
+  // Step 1: Upload all supported media/attachment entries to R2 with workspace SHA-256 deduplication
+  const assetByPath = new Map<string, string>();
+  const assetByBasename = new Map<string, string>();
+  let importedAssets = 0;
+  let deduplicatedAssets = 0;
+
+  for (const ae of assetEntries) {
+    try {
+      const baseName = ae.path.split('/').pop() ?? 'asset';
+      // Strip Docat export prefix `{8hex}_` so original filenames also resolve cleanly
+      const originalName = baseName.replace(/^[0-9a-f]{8}_/i, '') || baseName;
+      const uploaded = await uploadAssetBytes(c.env, {
+        userId,
+        workspaceId,
+        filename: originalName,
+        mimeType: ae.mimeType,
+        bytes: ae.data,
+      });
+      if (uploaded.deduplicated) deduplicatedAssets++;
+      else importedAssets++;
+
+      assetByPath.set(ae.path.toLowerCase(), uploaded.id);
+      if (!assetByBasename.has(baseName.toLowerCase())) {
+        assetByBasename.set(baseName.toLowerCase(), uploaded.id);
+      }
+      if (!assetByBasename.has(originalName.toLowerCase())) {
+        assetByBasename.set(originalName.toLowerCase(), uploaded.id);
+      }
+    } catch {
+      skippedEntries++;
+    }
+  }
+
+  // Step 2: Order Markdown entries (parents/index.md before children; manifest order preserved)
+  const isIndexMd = (p: string) => {
+    const base = (p.split('/').pop() ?? '').toLowerCase();
+    return base === 'index.md' || base === 'readme.md';
+  };
+
+  mdEntries.sort((a, b) => {
+    const oa = manifestOrder.get(a.path.toLowerCase());
+    const ob = manifestOrder.get(b.path.toLowerCase());
+    if (oa !== undefined && ob !== undefined) return oa - ob;
+    const da = a.path.split('/').length - (isIndexMd(a.path) ? 1 : 0);
+    const dbDepth = b.path.split('/').length - (isIndexMd(b.path) ? 1 : 0);
+    if (da !== dbDepth) return da - dbDepth;
+    if (isIndexMd(a.path) !== isIndexMd(b.path)) return isIndexMd(a.path) ? -1 : 1;
+    return a.path.localeCompare(b.path);
+  });
+
+  // Track last Fractional Indexing key per parentId
+  const lastSortKeyByParent = new Map<string, string | null>();
+  const getNextSortKey = async (parentId: string | null): Promise<string> => {
+    const mapKey = parentId ?? '__ROOT__';
+    if (!lastSortKeyByParent.has(mapKey)) {
+      const sibs = await db
+        .select({ sortOrder: documents.sortOrder })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.workspaceId, workspaceId),
+            isNull(documents.deletedAt),
+            parentId ? eq(documents.parentId, parentId) : isNull(documents.parentId),
+          ),
+        )
+        .orderBy(asc(documents.sortOrder));
+      lastSortKeyByParent.set(mapKey, sibs.length > 0 ? sibs[sibs.length - 1]!.sortOrder : null);
+    }
+    const nextKey = generateKeyBetween(lastSortKeyByParent.get(mapKey) ?? null, null);
+    lastSortKeyByParent.set(mapKey, nextKey);
+    return nextKey;
+  };
+
+  const now = Date.now();
+  const folderDocIds = new Map<string, string>(); // normalized folder path -> docId
+  const createdDocs: Array<{ id: string; parentId: string | null; wikiLinks: string[] }> = [];
+
+  const insertImportedDoc = async (params: {
+    parentId: string | null;
+    title: string;
+    icon: string;
+    contentMd: string;
+    tags: string[];
+  }): Promise<string> => {
+    const docId = generateId();
+    const sortOrder = await getNextSortKey(params.parentId);
+    const compiled = compileMarkdown(params.contentMd);
+    const byteSize = new TextEncoder().encode(params.contentMd).byteLength;
+
+    let contentStorage: 'd1' | 'r2' = 'd1';
+    let storedMd: string | null = params.contentMd;
+    let contentR2Key: string | null = null;
+    if (byteSize > D1_CONTENT_BYTE_LIMIT) {
+      contentStorage = 'r2';
+      storedMd = null;
+      contentR2Key = `docs/${workspaceId}/${docId}/latest.md`;
+      await c.env.BUCKET.put(contentR2Key, params.contentMd, {
+        httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
+      });
+    }
+
+    const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+    await db.insert(documents).values({
+      id: docId,
+      workspaceId,
+      parentId: params.parentId,
+      title: params.title,
+      icon: params.icon,
+      sortOrder,
+      contentStorage,
+      contentMd: storedMd,
+      contentR2Key,
+      excerpt: compiled.excerpt,
+      tagsJson: JSON.stringify(params.tags),
+      isFavorite: 0,
+      isArchived: 0,
+      version: 1,
+      syncSeq,
+      createdBy: userId,
+      updatedBy: userId,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await upsertDocumentFts(c.env.DB, {
+      documentId: docId,
+      workspaceId,
+      title: params.title,
+      plainText: compiled.plainText,
+    });
+
+    createdDocs.push({ id: docId, parentId: params.parentId, wikiLinks: compiled.wikiLinks });
+    return docId;
+  };
+
+  const ensureFolderDoc = async (folderPath: string): Promise<string | null> => {
+    if (!folderPath) return baseParentId;
+    const key = folderPath.toLowerCase();
+    const existingId = folderDocIds.get(key);
+    if (existingId) return existingId;
+
+    const parts = folderPath.split('/');
+    const parentFolder = parts.slice(0, -1).join('/');
+    const parentId = await ensureFolderDoc(parentFolder);
+    const folderTitle = parts[parts.length - 1] || '文件夹';
+    const createdId = await insertImportedDoc({
+      parentId,
+      title: folderTitle.slice(0, 200),
+      icon: '📁',
+      contentMd: '',
+      tags: [],
+    });
+    folderDocIds.set(key, createdId);
+    return createdId;
+  };
+
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  for (const mdEntry of mdEntries) {
+    const rawMd = decoder.decode(mdEntry.data);
+    const fm = parseMarkdownFrontmatter(rawMd);
+    const rewrittenBody = rewriteImportedMarkdownAssets(
+      mdEntry.path,
+      fm.body,
+      assetByPath,
+      assetByBasename,
+    );
+
+    const parts = mdEntry.path.split('/');
+    const fileName = parts[parts.length - 1] ?? 'note.md';
+    const dirParts = parts.slice(0, -1);
+    const dirPath = dirParts.join('/');
+
+    if (isIndexMd(mdEntry.path) && dirParts.length > 0) {
+      // Folder's `index.md` represents the folder node itself (matches Docat export layout)
+      const parentFolderPath = dirParts.slice(0, -1).join('/');
+      const parentId = await ensureFolderDoc(parentFolderPath);
+      const fallbackName = dirParts[dirParts.length - 1] || fileName;
+      const title = deriveDocTitle(fallbackName, fm.title, rewrittenBody);
+
+      const folderKey = dirPath.toLowerCase();
+      if (!folderDocIds.has(folderKey)) {
+        const docId = await insertImportedDoc({
+          parentId,
+          title,
+          icon: fm.icon ?? '📄',
+          contentMd: rewrittenBody,
+          tags: fm.tags,
+        });
+        folderDocIds.set(folderKey, docId);
+      } else {
+        // Folder placeholder was already created -> attach as child
+        await insertImportedDoc({
+          parentId: folderDocIds.get(folderKey)!,
+          title,
+          icon: fm.icon ?? '📄',
+          contentMd: rewrittenBody,
+          tags: fm.tags,
+        });
+      }
+    } else {
+      const parentId = await ensureFolderDoc(dirPath);
+      const title = deriveDocTitle(fileName, fm.title, rewrittenBody);
+      const docId = await insertImportedDoc({
+        parentId,
+        title,
+        icon: fm.icon ?? '📄',
+        contentMd: rewrittenBody,
+        tags: fm.tags,
+      });
+      // If a sibling folder shares the same basename (e.g. `Guide.md` + `Guide/sub.md`), link them
+      const potentialFolder = `${dirPath ? `${dirPath}/` : ''}${stripFileExt(fileName)}`.toLowerCase();
+      if (!folderDocIds.has(potentialFolder)) {
+        folderDocIds.set(potentialFolder, docId);
+      }
+    }
+  }
+
+  // Step 3: Second pass to resolve cross-document `[[wikiLinks]]` into `document_links`
+  for (const item of createdDocs) {
+    if (item.wikiLinks.length > 0) {
+      await syncDocumentLinks(db, workspaceId, item.id, item.wikiLinks);
+    }
+  }
+
+  const rootDocIds = createdDocs.filter((d) => d.parentId === baseParentId).map((d) => d.id);
+  const result: ImportResult = {
+    importedDocs: createdDocs.length,
+    importedAssets,
+    deduplicatedAssets,
+    skippedEntries,
+    rootDocIds,
+  };
+
+  return ok(c, result, 201);
 });
 
 // 4. Full Workspace Markdown + R2 Assets ZIP Export
@@ -898,10 +1520,12 @@ documentRoutes.patch('/:id', async (c) => {
     throw new AppError(404, ErrorCodes.NOT_FOUND, '文档不存在');
   }
 
-  if (existing.version !== input.version) {
+  const isConflict = existing.version !== input.version;
+  if (isConflict && !input.forceOverwrite) {
     throw new AppError(409, ErrorCodes.DOC_VERSION_CONFLICT, '文档已在其他端更新，请先刷新', {
       serverVersion: existing.version,
       clientVersion: input.version,
+      serverUpdatedAt: existing.updatedAt,
     });
   }
 
@@ -909,8 +1533,22 @@ documentRoutes.patch('/:id', async (c) => {
   const nextTitle = input.title ?? existing.title;
   const currentContent = input.contentMd !== undefined ? input.contentMd : prevContent;
 
+  // When forcing overwrite over a newer server version, preserve the overwritten server version
+  // as a `'conflict'` revision snapshot in R2 so zero work is ever lost.
+  if (isConflict && input.forceOverwrite) {
+    await captureRevision(c.env, db, {
+      workspaceId,
+      documentId: docId,
+      version: existing.version,
+      title: existing.title,
+      contentMd: prevContent,
+      reason: 'conflict',
+      userId,
+    });
+  }
+
   // Time-window auto-revision snapshot (opt-in via user settings, default OFF)
-  if (input.contentMd !== undefined && input.contentMd !== prevContent && prevContent.trim().length > 0) {
+  if (!isConflict && input.contentMd !== undefined && input.contentMd !== prevContent && prevContent.trim().length > 0) {
     const authorRow = await db.query.users.findFirst({
       columns: { autoRevisionEnabled: true },
       where: eq(users.id, userId),
@@ -967,6 +1605,7 @@ documentRoutes.patch('/:id', async (c) => {
   const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
   const nextVersion = existing.version + 1;
 
+  const expectedVersion = input.forceOverwrite ? existing.version : input.version;
   const updateRes = await c.env.DB.prepare(
     `UPDATE documents
      SET title = ?,
@@ -1002,7 +1641,7 @@ documentRoutes.patch('/:id', async (c) => {
       now,
       docId,
       workspaceId,
-      input.version,
+      expectedVersion,
     )
     .run();
 
@@ -1149,7 +1788,7 @@ documentRoutes.post('/:id/move', async (c) => {
   });
 });
 
-// 11. Soft delete or permanently delete document
+// 11. Soft delete (cascades to descendants so children never become sidebar ghosts) or permanently delete document
 documentRoutes.delete('/:id', async (c) => {
   const { userId, workspaceId } = getAuth(c);
   const docId = c.req.param('id');
@@ -1164,41 +1803,61 @@ documentRoutes.delete('/:id', async (c) => {
     throw new AppError(404, ErrorCodes.NOT_FOUND, '文档不存在');
   }
 
-  await unpublishDocumentByDocId(c.env, docId);
-
   if (permanent) {
-    if (existing.contentR2Key) {
-      await c.env.BUCKET.delete(existing.contentR2Key);
-    }
-    const revs = await db
-      .select({ key: documentRevisions.contentR2Key })
-      .from(documentRevisions)
-      .where(eq(documentRevisions.documentId, docId));
-    for (const r of revs) {
-      await c.env.BUCKET.delete(r.key);
-    }
-    await deleteDocumentFts(c.env.DB, docId);
-    await db.delete(documents).where(eq(documents.id, docId));
-    return ok(c, { deleted: true, permanent: true });
+    await permanentlyDeleteDocuments(c.env, [
+      { id: existing.id, contentR2Key: existing.contentR2Key },
+    ]);
+    return ok(c, { deleted: true, permanent: true, affectedCount: 1 });
   }
 
-  const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
-  await db
-    .update(documents)
-    .set({
-      deletedAt: now,
-      version: existing.version + 1,
-      syncSeq,
-      updatedBy: userId,
-      updatedAt: now,
-    })
-    .where(eq(documents.id, docId));
+  // BFS-collect target document + all active descendants so the entire subtree moves to trash cleanly
+  const activeDocs = await db
+    .select({ id: documents.id, parentId: documents.parentId, version: documents.version })
+    .from(documents)
+    .where(and(eq(documents.workspaceId, workspaceId), isNull(documents.deletedAt)));
 
-  await deleteDocumentFts(c.env.DB, docId);
-  return ok(c, { deleted: true, permanent: false });
+  const childrenByParent = new Map<string, Array<{ id: string; version: number }>>();
+  for (const d of activeDocs) {
+    if (!d.parentId) continue;
+    const arr = childrenByParent.get(d.parentId) ?? [];
+    arr.push({ id: d.id, version: d.version });
+    childrenByParent.set(d.parentId, arr);
+  }
+
+  const toSoftDelete: Array<{ id: string; version: number }> = [
+    { id: existing.id, version: existing.version },
+  ];
+  const seen = new Set<string>([existing.id]);
+  for (let i = 0; i < toSoftDelete.length; i++) {
+    const curr = toSoftDelete[i]!;
+    for (const child of childrenByParent.get(curr.id) ?? []) {
+      if (!seen.has(child.id)) {
+        seen.add(child.id);
+        toSoftDelete.push(child);
+      }
+    }
+  }
+
+  for (const item of toSoftDelete) {
+    await unpublishDocumentByDocId(c.env, item.id);
+    const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+    await db
+      .update(documents)
+      .set({
+        deletedAt: now,
+        version: item.version + 1,
+        syncSeq,
+        updatedBy: userId,
+        updatedAt: now,
+      })
+      .where(eq(documents.id, item.id));
+    await deleteDocumentFts(c.env.DB, item.id);
+  }
+
+  return ok(c, { deleted: true, permanent: false, affectedCount: toSoftDelete.length });
 });
 
-// 12. Restore document from trash
+// 12. Restore document from trash (promotes to root if parent is still deleted; restores co-deleted subtree)
 documentRoutes.post('/:id/restore', async (c) => {
   const { userId, workspaceId } = getAuth(c);
   const docId = c.req.param('id');
@@ -1216,29 +1875,79 @@ documentRoutes.post('/:id/restore', async (c) => {
     throw new AppError(404, ErrorCodes.NOT_FOUND, '回收站中未找到该文档');
   }
 
-  const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
-  await db
-    .update(documents)
-    .set({
-      deletedAt: null,
-      version: existing.version + 1,
-      syncSeq,
-      updatedBy: userId,
-      updatedAt: now,
-    })
-    .where(eq(documents.id, docId));
+  // If parent no longer exists or is still in trash, promote restored doc to root so it's visible in Sidebar
+  let restoredParentId: string | null = existing.parentId;
+  if (restoredParentId) {
+    const liveParent = await db.query.documents.findFirst({
+      where: and(
+        eq(documents.id, restoredParentId),
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+      ),
+      columns: { id: true },
+    });
+    if (!liveParent) {
+      restoredParentId = null;
+    }
+  }
 
-  const md = await loadDocumentContentMd(c.env, existing);
-  const compiled = compileMarkdown(md);
-  await Promise.all([
-    upsertDocumentFts(c.env.DB, {
-      documentId: docId,
+  // Also restore descendants that were cascade-deleted at the same timestamp
+  const trashedDocs = await db
+    .select()
+    .from(documents)
+    .where(and(eq(documents.workspaceId, workspaceId), isNotNull(documents.deletedAt)));
+
+  const childrenByParent = new Map<string, Array<typeof documents.$inferSelect>>();
+  for (const d of trashedDocs) {
+    if (!d.parentId || d.deletedAt !== existing.deletedAt) continue;
+    const arr = childrenByParent.get(d.parentId) ?? [];
+    arr.push(d);
+    childrenByParent.set(d.parentId, arr);
+  }
+
+  const toRestore: Array<typeof documents.$inferSelect> = [existing];
+  const seen = new Set<string>([existing.id]);
+  for (let i = 0; i < toRestore.length; i++) {
+    const curr = toRestore[i]!;
+    for (const child of childrenByParent.get(curr.id) ?? []) {
+      if (!seen.has(child.id)) {
+        seen.add(child.id);
+        toRestore.push(child);
+      }
+    }
+  }
+
+  const restoredPayloads: Array<{ doc: typeof documents.$inferSelect; wikiLinks: string[] }> = [];
+  for (const item of toRestore) {
+    const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+    await db
+      .update(documents)
+      .set({
+        parentId: item.id === existing.id ? restoredParentId : item.parentId,
+        deletedAt: null,
+        version: item.version + 1,
+        syncSeq,
+        updatedBy: userId,
+        updatedAt: now,
+      })
+      .where(eq(documents.id, item.id));
+
+    const md = await loadDocumentContentMd(c.env, item);
+    const compiled = compileMarkdown(md);
+    await upsertDocumentFts(c.env.DB, {
+      documentId: item.id,
       workspaceId,
-      title: existing.title,
+      title: item.title,
       plainText: compiled.plainText,
-    }),
-    syncDocumentLinks(db, workspaceId, docId, compiled.wikiLinks),
-  ]);
+    });
+    restoredPayloads.push({ doc: item, wikiLinks: compiled.wikiLinks });
+  }
 
-  return ok(c, { restored: true, id: docId });
+  for (const entry of restoredPayloads) {
+    if (entry.wikiLinks.length > 0) {
+      await syncDocumentLinks(db, workspaceId, entry.doc.id, entry.wikiLinks);
+    }
+  }
+
+  return ok(c, { restored: true, id: docId, restoredCount: toRestore.length });
 });

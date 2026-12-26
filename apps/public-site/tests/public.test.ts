@@ -43,5 +43,17 @@ describe('@docat/public-site', () => {
     const gate = renderPasswordGateHtml('hello', '标题', 'Docat', '密码错误');
     expect(gate).toContain('密码错误');
     expect(gate).toContain('action="/p/hello/unlock"');
+    expect(gate).not.toContain('cf-turnstile');
+
+    const gateWithTurnstile = renderPasswordGateHtml(
+      'hello',
+      '标题',
+      'Docat',
+      undefined,
+      '/p/hello',
+      '0x4AAAAAAA_sitekey',
+    );
+    expect(gateWithTurnstile).toContain('cf-turnstile');
+    expect(gateWithTurnstile).toContain('0x4AAAAAAA_sitekey');
   });
 });

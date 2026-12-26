@@ -1,10 +1,26 @@
 import type { AdminUserItem, InviteCodeItem } from '@docat/shared';
-import { Ban, Check, Copy, Link2, Plus, ShieldCheck, Ticket, Users } from 'lucide-react';
+import {
+  Ban,
+  Check,
+  Copy,
+  KeyRound,
+  Link2,
+  Plus,
+  Shield,
+  ShieldCheck,
+  Ticket,
+  Trash2,
+  UserCheck,
+  UserX,
+  Users,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { api, ApiClientError } from '../lib/api';
 
 interface AdminInvitesViewProps {
   embedded?: boolean;
+  currentUserId?: string;
 }
 
 const STATUS_STYLE: Record<InviteCodeItem['status'], { label: string; cls: string }> = {
@@ -26,7 +42,7 @@ const STATUS_STYLE: Record<InviteCodeItem['status'], { label: string; cls: strin
   },
 };
 
-export function AdminInvitesView({ embedded = false }: AdminInvitesViewProps) {
+export function AdminInvitesView({ embedded = false, currentUserId }: AdminInvitesViewProps) {
   const [invites, setInvites] = useState<InviteCodeItem[]>([]);
   const [users, setUsers] = useState<AdminUserItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -35,8 +51,14 @@ export function AdminInvitesView({ embedded = false }: AdminInvitesViewProps) {
   const [note, setNote] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<string>('7');
   const [creating, setCreating] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tempPasswordBanner, setTempPasswordBanner] = useState<{
+    displayName: string;
+    email: string | null;
+    password: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -79,6 +101,92 @@ export function AdminInvitesView({ embedded = false }: AdminInvitesViewProps) {
     if (!confirm(`确定作废邀请码 ${item.code} 吗？`)) return;
     await api.revokeAdminInvite(item.id);
     await load();
+  }
+
+  async function handleResetUserPassword(u: AdminUserItem) {
+    if (!confirm(`确定为「${u.displayName}」生成新的临时密码并强制下线其所有已登录会话吗？`)) {
+      return;
+    }
+    setBusyUserId(u.id);
+    setError(null);
+    try {
+      const res = await api.adminResetUserPassword(u.id);
+      setTempPasswordBanner({
+        displayName: u.displayName,
+        email: u.email,
+        password: res.temporaryPassword,
+      });
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : '重置密码失败');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
+  async function handleToggleUserDisabled(u: AdminUserItem) {
+    const nextDisabled = !u.disabledAt;
+    if (
+      !confirm(
+        nextDisabled
+          ? `确定禁用账号「${u.displayName}」吗？禁用后其全部登录会话将立即失效。`
+          : `确定重新启用账号「${u.displayName}」吗？`,
+      )
+    ) {
+      return;
+    }
+    setBusyUserId(u.id);
+    setError(null);
+    try {
+      await api.adminUpdateUser(u.id, { disabled: nextDisabled });
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : '更新账号状态失败');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
+  async function handleToggleUserRole(u: AdminUserItem) {
+    const nextRole = u.role === 'admin' ? 'user' : 'admin';
+    if (
+      !confirm(
+        nextRole === 'admin'
+          ? `确定将「${u.displayName}」设为系统管理员吗？`
+          : `确定取消「${u.displayName}」的管理员权限吗？`,
+      )
+    ) {
+      return;
+    }
+    setBusyUserId(u.id);
+    setError(null);
+    try {
+      await api.adminUpdateUser(u.id, { role: nextRole });
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : '修改角色失败');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
+  async function handleDeleteUser(u: AdminUserItem) {
+    if (
+      !confirm(
+        `危险操作：确定永久删除成员「${u.displayName} (${u.email ?? u.id})」及其工作区内的全部文档、附件与公开页面吗？此操作不可撤销！`,
+      )
+    ) {
+      return;
+    }
+    setBusyUserId(u.id);
+    setError(null);
+    try {
+      await api.adminDeleteUser(u.id);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : '删除成员失败');
+    } finally {
+      setBusyUserId(null);
+    }
   }
 
   function copyText(text: string, key: string) {
@@ -310,38 +418,147 @@ export function AdminInvitesView({ embedded = false }: AdminInvitesViewProps) {
         )}
       </section>
 
-      {/* Registered Users Summary */}
+      {/* Registered Users Management */}
       <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
-        <div className="px-4 sm:px-5 py-3.5 border-b border-neutral-200 dark:border-neutral-800 flex items-center gap-2 text-sm font-semibold">
-          <Users className="w-4 h-4 text-neutral-500" />
-          已注册成员 ({users.length})
+        <div className="px-4 sm:px-5 py-3.5 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 text-sm font-semibold">
+          <span className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-neutral-500" />
+            已注册成员管理 ({users.length})
+          </span>
+          <span className="text-[11px] font-normal text-neutral-400">
+            支持重置密码、变更角色、禁用或删除成员
+          </span>
         </div>
-        <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
-          {users.map((u) => (
-            <div
-              key={u.id}
-              className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-sm"
-            >
-              <div className="min-w-0">
-                <div className="font-medium truncate">{u.displayName}</div>
-                <div className="text-xs text-neutral-500 truncate">{u.email}</div>
+
+        {tempPasswordBanner && (
+          <div className="mx-4 sm:mx-5 mt-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/35 p-3.5 space-y-2">
+            <div className="flex items-start justify-between gap-2">
+              <div className="text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                已为「{tempPasswordBanner.displayName}」重置密码（原有会话已全部注销，请立即复制发送给对方）：
               </div>
-              <div className="flex items-center gap-2.5 text-xs shrink-0">
-                <span
-                  className={`px-2 py-0.5 rounded-full font-medium ${
-                    u.role === 'admin'
-                      ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                      : 'bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400'
-                  }`}
-                >
-                  {u.role === 'admin' ? '管理员' : '成员'}
-                </span>
-                <span className="text-neutral-400">
-                  {new Date(u.createdAt).toLocaleDateString('zh-CN')}
-                </span>
-              </div>
+              <button
+                type="button"
+                onClick={() => setTempPasswordBanner(null)}
+                className="p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
-          ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-neutral-950 border border-emerald-200 dark:border-emerald-800 font-mono text-sm font-bold tracking-wider">
+                {tempPasswordBanner.password}
+              </code>
+              <button
+                type="button"
+                onClick={() => copyText(tempPasswordBanner.password, 'temp-pwd')}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 cursor-pointer"
+              >
+                {copiedKey === 'temp-pwd' ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {copiedKey === 'temp-pwd' ? '已复制' : '复制临时密码'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+          {users.map((u) => {
+            const isSelf = currentUserId === u.id;
+            const isDisabled = Boolean(u.disabledAt);
+            const busy = busyUserId === u.id;
+            return (
+              <div
+                key={u.id}
+                className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`font-medium truncate ${isDisabled ? 'line-through text-neutral-400' : ''}`}>
+                      {u.displayName}
+                    </span>
+                    {isSelf && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
+                        当前账号
+                      </span>
+                    )}
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                        u.role === 'admin'
+                          ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                          : 'bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400'
+                      }`}
+                    >
+                      {u.role === 'admin' ? '管理员' : '成员'}
+                    </span>
+                    {isDisabled && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                        已禁用
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-neutral-500 mt-0.5 truncate">
+                    {u.email ?? '未绑定邮箱'} · 加入于 {new Date(u.createdAt).toLocaleDateString('zh-CN')}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleResetUserPassword(u)}
+                    title="生成临时密码并注销该用户会话"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    重置密码
+                  </button>
+
+                  {!isSelf && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleUserRole(u)}
+                        title={u.role === 'admin' ? '取消管理员权限' : '设为管理员'}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Shield className="w-3.5 h-3.5" />
+                        {u.role === 'admin' ? '降为成员' : '设为管理员'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleUserDisabled(u)}
+                        title={isDisabled ? '重新启用账号' : '禁用账号并立即踢出会话'}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border disabled:opacity-40 cursor-pointer ${
+                          isDisabled
+                            ? 'border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                            : 'border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                        }`}
+                      >
+                        {isDisabled ? <UserCheck className="w-3.5 h-3.5" /> : <UserX className="w-3.5 h-3.5" />}
+                        {isDisabled ? '启用' : '禁用'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleDeleteUser(u)}
+                        title="永久删除账号与工作区数据"
+                        className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>

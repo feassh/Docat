@@ -18,10 +18,11 @@ import { and, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AppEnv, Env } from '../env.js';
 import { AppError, ok, parseJsonBody } from '../lib/response.js';
+import { getChannelEncryptionKey } from '../lib/security.js';
 import { getAuth, requireAuth } from '../middleware/auth.js';
 
 export function getEncryptionKey(env: Env): string {
-  return env.CHANNEL_ENCRYPTION_KEY || 'dev-channel-encryption-key-please-change-in-prod';
+  return getChannelEncryptionKey(env);
 }
 
 export function buildAdapterRuntimeCtx(env: Env) {

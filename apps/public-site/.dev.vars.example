@@ -1,2 +1,6 @@
 # 需与 apps/api/.dev.vars 中的 JWT_SECRET 保持一致（用于校验加密公开页解锁 Cookie）
 JWT_SECRET="dev-jwt-secret-please-change-in-production-32bytes"
+
+# 可选：用于加密公开页密码解锁防刷的 Cloudflare Turnstile 密钥
+TURNSTILE_SITE_KEY=""
+TURNSTILE_SECRET_KEY=""

@@ -1,4 +1,12 @@
-import type { ChannelSummary, UserProfile } from '@docat/shared';
+import type {
+  AssetListItem,
+  AssetStorageSummary,
+  ChannelSummary,
+  DocumentTreeNode,
+  ImportResult,
+  SessionItem,
+  UserProfile,
+} from '@docat/shared';
 import {
   Archive,
   Calendar,
@@ -6,19 +14,28 @@ import {
   Copy,
   Database,
   Download,
+  ExternalLink,
+  FileUp,
+  FolderArchive,
   Github,
+  HardDrive,
   History,
+  KeyRound,
   Link2,
+  Loader2,
+  LogOut,
+  Monitor,
   MoonStar,
   RefreshCw,
   Save,
   Send,
   Settings,
   ShieldCheck,
+  Trash2,
   Unlink,
   User,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api, ApiClientError } from '../lib/api';
 import type { SettingsSection } from '../lib/route';
 import { AdminInvitesView } from './AdminInvitesView';
@@ -28,11 +45,14 @@ export type { SettingsSection };
 
 interface SettingsViewProps {
   user: UserProfile;
+  tree: DocumentTreeNode[];
   channels: ChannelSummary[];
   activeSection: SettingsSection;
   onSelectSection: (section: SettingsSection) => void;
   onUpdated: (user: UserProfile) => void;
   onChannelsChanged: () => void;
+  onDocumentsImported: (firstDocId?: string) => void;
+  onForceLogout: () => void;
 }
 
 const COMMON_TIMEZONES = [
@@ -46,6 +66,37 @@ const COMMON_TIMEZONES = [
   'Europe/London',
 ];
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function summarizeUserAgent(ua: string | null): string {
+  if (!ua) return '未知设备 / API 客户端';
+  const browser = /Edg\//.test(ua)
+    ? 'Edge'
+    : /Chrome\//.test(ua)
+      ? 'Chrome'
+      : /Firefox\//.test(ua)
+        ? 'Firefox'
+        : /Safari\//.test(ua)
+          ? 'Safari'
+          : '客户端';
+  const os = /Windows/.test(ua)
+    ? 'Windows'
+    : /iPhone|iPad/.test(ua)
+      ? 'iOS'
+      : /Android/.test(ua)
+        ? 'Android'
+        : /Mac OS X/.test(ua)
+          ? 'macOS'
+          : /Linux/.test(ua)
+            ? 'Linux'
+            : '';
+  return os ? `${browser} · ${os}` : browser;
+}
+
 interface NavItem {
   id: SettingsSection;
   label: string;
@@ -58,13 +109,18 @@ interface NavItem {
 
 export function SettingsView({
   user,
+  tree,
   channels,
   activeSection,
   onSelectSection,
   onUpdated,
   onChannelsChanged,
+  onDocumentsImported,
+  onForceLogout,
 }: SettingsViewProps) {
   const [displayName, setDisplayName] = useState(user.displayName);
+  const [workspaceName, setWorkspaceName] = useState(user.workspaceName);
+  const [workspaceIcon, setWorkspaceIcon] = useState(user.workspaceIcon || '🐱');
   const [timezone, setTimezone] = useState(user.timezone);
   const [qhEnabled, setQhEnabled] = useState(user.quietHours?.enabled ?? false);
   const [qhStart, setQhStart] = useState(user.quietHours?.start ?? '23:00');
@@ -79,6 +135,33 @@ export function SettingsView({
   const [copiedIcs, setCopiedIcs] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Change Password State
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [revokeOthersOnChange, setRevokeOthersOnChange] = useState(true);
+  const [changingPwd, setChangingPwd] = useState(false);
+
+  // Active Sessions State
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionBusyId, setSessionBusyId] = useState<string | null>(null);
+
+  // Data Import State
+  const [importParentId, setImportParentId] = useState<string>('');
+  const [importing, setImporting] = useState(false);
+  const [lastImportResult, setLastImportResult] = useState<ImportResult | null>(null);
+  const mdImportInputRef = useRef<HTMLInputElement | null>(null);
+  const zipImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  // R2 Media Assets Management State
+  const [assetItems, setAssetItems] = useState<AssetListItem[]>([]);
+  const [assetSummary, setAssetSummary] = useState<AssetStorageSummary | null>(null);
+  const [assetsLoading, setAssetsLoading] = useState(false);
+  const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [deletingAssetId, setDeletingAssetId] = useState<string | null>(null);
+  const [showAllAssets, setShowAllAssets] = useState(false);
+
   const effectiveSection: SettingsSection =
     activeSection === 'invites' && user.role !== 'admin' ? 'general' : activeSection;
 
@@ -87,6 +170,8 @@ export function SettingsView({
 
   useEffect(() => {
     setDisplayName(user.displayName);
+    setWorkspaceName(user.workspaceName);
+    setWorkspaceIcon(user.workspaceIcon || '🐱');
     setTimezone(user.timezone);
     setQhEnabled(user.quietHours?.enabled ?? false);
     setQhStart(user.quietHours?.start ?? '23:00');
@@ -94,6 +179,39 @@ export function SettingsView({
     setQhBehavior(user.quietHours?.behavior ?? 'defer');
     setAutoRevisionEnabled(user.autoRevisionEnabled);
   }, [user]);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const res = await api.getSessions();
+      setSessions(res.items);
+    } catch {
+      // non-blocking
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  const loadAssets = useCallback(async () => {
+    setAssetsLoading(true);
+    try {
+      const res = await api.getAssets();
+      setAssetItems(res.items);
+      setAssetSummary(res.summary);
+    } catch {
+      // non-blocking
+    } finally {
+      setAssetsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (effectiveSection === 'general') {
+      void loadSessions();
+    } else if (effectiveSection === 'data') {
+      void loadAssets();
+    }
+  }, [effectiveSection, loadSessions, loadAssets]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -125,6 +243,8 @@ export function SettingsView({
     try {
       const updated = await api.updateMe({
         displayName: displayName.trim(),
+        workspaceName: workspaceName.trim() || user.workspaceName,
+        workspaceIcon: workspaceIcon.trim() || '🐱',
         timezone,
         quietHours: {
           enabled: qhEnabled,
@@ -135,11 +255,173 @@ export function SettingsView({
         autoRevisionEnabled,
       });
       onUpdated(updated);
-      setMsg({ ok: true, text: '个人设置已保存' });
+      setMsg({ ok: true, text: '个人与工作区设置已保存' });
     } catch (err) {
       setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '保存失败' });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setMsg(null);
+    if (newPassword !== confirmNewPassword) {
+      setMsg({ ok: false, text: '两次输入的新密码不一致' });
+      return;
+    }
+    setChangingPwd(true);
+    try {
+      const res = await api.changePassword({
+        currentPassword: user.hasPassword ? currentPassword : undefined,
+        newPassword,
+        revokeOtherSessions: revokeOthersOnChange,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setMsg({
+        ok: true,
+        text: `密码修改成功${res.revokedSessions > 0 ? `，已注销其他 ${res.revokedSessions} 个设备会话` : ''}`,
+      });
+      void loadSessions();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '修改密码失败' });
+    } finally {
+      setChangingPwd(false);
+    }
+  }
+
+  async function handleRevokeSession(session: SessionItem) {
+    if (
+      session.isCurrent &&
+      !confirm('这是你当前正在使用的会话，注销后将立即退出登录，确认继续？')
+    ) {
+      return;
+    }
+    setSessionBusyId(session.id);
+    setMsg(null);
+    try {
+      const res = await api.revokeSession(session.id);
+      if (res.revokedCurrent) {
+        onForceLogout();
+        return;
+      }
+      setMsg({ ok: true, text: '已踢出该登录会话' });
+      await loadSessions();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '操作失败' });
+    } finally {
+      setSessionBusyId(null);
+    }
+  }
+
+  async function handleRevokeOtherSessions(includeAll = false) {
+    const confirmText = includeAll
+      ? '确定注销全部设备（包含当前浏览器）的登录会话吗？'
+      : '确定注销除当前设备以外的其他全部登录会话吗？';
+    if (!confirm(confirmText)) return;
+    setSessionBusyId('__all__');
+    setMsg(null);
+    try {
+      const res = await api.revokeOtherSessions(includeAll);
+      if (includeAll) {
+        onForceLogout();
+        return;
+      }
+      setMsg({ ok: true, text: `已退出其他 ${res.revokedCount} 个设备会话` });
+      await loadSessions();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '操作失败' });
+    } finally {
+      setSessionBusyId(null);
+    }
+  }
+
+  async function handleImportMarkdown(files: File[]) {
+    if (files.length === 0) return;
+    setImporting(true);
+    setMsg(null);
+    setLastImportResult(null);
+    try {
+      const res = await api.importMarkdownFiles(files, importParentId || null);
+      setLastImportResult(res);
+      setMsg({
+        ok: true,
+        text: `成功导入 ${res.importedDocs} 篇 Markdown 文档！`,
+      });
+      onDocumentsImported();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '导入 Markdown 失败' });
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleImportZip(file: File | undefined) {
+    if (!file) return;
+    setImporting(true);
+    setMsg(null);
+    setLastImportResult(null);
+    try {
+      const res = await api.importZipArchive(file, importParentId || null);
+      setLastImportResult(res);
+      setMsg({
+        ok: true,
+        text: `ZIP 导入完成：共导入 ${res.importedDocs} 篇文档、新增 ${res.importedAssets} 个附件${
+          res.deduplicatedAssets > 0 ? `（复用去重 ${res.deduplicatedAssets} 个）` : ''
+        }`,
+      });
+      onDocumentsImported();
+      void loadAssets();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '导入 ZIP 失败' });
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleCleanupOrphans() {
+    if (!assetSummary || assetSummary.orphanCount === 0) return;
+    if (
+      !confirm(
+        `确定立即清理 ${assetSummary.orphanCount} 个未被任何文档引用的 R2 附件（共 ${formatBytes(assetSummary.orphanBytes)}）吗？此操作不可撤销。`,
+      )
+    ) {
+      return;
+    }
+    setCleaningOrphans(true);
+    setMsg(null);
+    try {
+      const res = await api.cleanupOrphanAssets();
+      setMsg({
+        ok: true,
+        text: `已清理 ${res.deletedAssets} 个未引用附件，释放 R2 空间 ${formatBytes(res.freedBytes)}`,
+      });
+      await loadAssets();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '清理附件失败' });
+    } finally {
+      setCleaningOrphans(false);
+    }
+  }
+
+  async function handleDeleteAsset(asset: AssetListItem) {
+    const prompt = asset.isReferenced
+      ? `警告：附件「${asset.filename}」仍被 ${asset.refCount} 处文档引用，强制删除将导致对应图片/链接失效！确定强制删除吗？`
+      : `确定删除未引用附件「${asset.filename}」并释放 ${formatBytes(asset.sizeBytes)} 吗？`;
+    if (!confirm(prompt)) return;
+
+    setDeletingAssetId(asset.id);
+    setMsg(null);
+    try {
+      await api.deleteAsset(asset.id, asset.isReferenced);
+      setMsg({ ok: true, text: `已删除附件「${asset.filename}」` });
+      await loadAssets();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '删除附件失败' });
+    } finally {
+      setDeletingAssetId(null);
     }
   }
 
@@ -185,9 +467,9 @@ export function SettingsView({
   const personalNav: NavItem[] = [
     {
       id: 'general',
-      label: '账号与偏好',
-      shortLabel: '账号与偏好',
-      desc: '资料、时区、免打扰与快捷登录',
+      label: '账号与安全',
+      shortLabel: '账号与安全',
+      desc: '资料、密码、登录会话与偏好',
       icon: <User className="w-4 h-4 shrink-0" />,
     },
     {
@@ -201,9 +483,9 @@ export function SettingsView({
     },
     {
       id: 'data',
-      label: '日历与数据',
-      shortLabel: '日历与数据',
-      desc: '.ics 订阅源与全库 ZIP 导出',
+      label: '数据与存储',
+      shortLabel: '数据与存储',
+      desc: '导入导出、.ics 与 R2 附件清理',
       icon: <Database className="w-4 h-4 shrink-0 text-sky-500" />,
     },
   ];
@@ -213,9 +495,9 @@ export function SettingsView({
       ? [
           {
             id: 'invites',
-            label: '邀请码管理',
-            shortLabel: '邀请码管理',
-            desc: '生成邀请码与查看注册成员',
+            label: '邀请码与成员',
+            shortLabel: '邀请码与成员',
+            desc: '邀请码、密码重置与成员权限',
             icon: <ShieldCheck className="w-4 h-4 shrink-0 text-indigo-500" />,
             badge: 'Admin',
             badgeTone: 'indigo',
@@ -282,6 +564,8 @@ export function SettingsView({
     );
   }
 
+  const displayedAssets = showAllAssets ? assetItems : assetItems.slice(0, 12);
+
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col lg:flex-row overflow-hidden bg-neutral-50/40 dark:bg-neutral-950">
       {/* Desktop Secondary Settings Navigation Rail */}
@@ -291,7 +575,9 @@ export function SettingsView({
             <Settings className="w-4 h-4 text-neutral-500" />
             设置中心
           </div>
-          <p className="text-xs text-neutral-500 mt-1 truncate">{user.workspaceName}</p>
+          <p className="text-xs text-neutral-500 mt-1 truncate">
+            {user.workspaceIcon || '🐱'} {user.workspaceName}
+          </p>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
@@ -383,10 +669,10 @@ export function SettingsView({
               <div>
                 <h2 className="text-xl font-bold tracking-tight flex items-center gap-2">
                   <User className="w-5 h-5 text-neutral-500" />
-                  账号与偏好
+                  账号与安全
                 </h2>
                 <p className="text-xs text-neutral-500 mt-1">
-                  管理你的个人资料、默认时区、推送免打扰时段与第三方快捷登录。
+                  管理你的个人资料、工作区名称、密码安全、活跃设备会话、免打扰时段与快捷登录。
                 </p>
               </div>
 
@@ -422,7 +708,7 @@ export function SettingsView({
                       </span>
                     </div>
                     <div className="text-xs text-neutral-500 mt-0.5 truncate">
-                      {user.email ?? '未绑定邮箱'} · 工作区：{user.workspaceName}
+                      {user.email ?? '未绑定邮箱'} · 工作区：{user.workspaceIcon || '🐱'} {user.workspaceName}
                     </div>
                   </div>
                 </div>
@@ -441,15 +727,15 @@ export function SettingsView({
                 </div>
               </div>
 
-              {/* Profile & Quiet Hours Form */}
+              {/* Profile, Workspace & Quiet Hours Form */}
               <form
                 onSubmit={handleSave}
                 className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden"
               >
-                    <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800">
-                  <div className="text-sm font-semibold">基础信息与偏好设置</div>
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800">
+                  <div className="text-sm font-semibold">基础信息与工作区偏好</div>
                   <p className="text-xs text-neutral-500 mt-0.5">
-                    管理显示名称、默认时区、推送免打扰时段与文档历史快照策略。
+                    管理显示名称、工作区标识、默认时区、推送免打扰时段与文档历史快照策略。
                   </p>
                 </div>
 
@@ -482,6 +768,32 @@ export function SettingsView({
                           </option>
                         ))}
                       </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                        工作区名称
+                      </label>
+                      <input
+                        required
+                        maxLength={64}
+                        value={workspaceName}
+                        onChange={(e) => setWorkspaceName(e.target.value)}
+                        className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                        工作区图标（Emoji）
+                      </label>
+                      <input
+                        maxLength={16}
+                        value={workspaceIcon}
+                        onChange={(e) => setWorkspaceIcon(e.target.value)}
+                        placeholder="🐱"
+                        className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
+                      />
                     </div>
                   </div>
 
@@ -586,6 +898,146 @@ export function SettingsView({
                 </div>
               </form>
 
+              {/* Change Password Form */}
+              <form
+                onSubmit={handleChangePassword}
+                className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden"
+              >
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-amber-500" />
+                  <span className="text-sm font-semibold">修改登录密码</span>
+                </div>
+                <div className="p-5 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                    {user.hasPassword && (
+                      <div>
+                        <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                          当前密码 *
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={currentPassword}
+                          onChange={(e) => setCurrentPassword(e.target.value)}
+                          placeholder="输入原密码"
+                          className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                        新密码 *（至少 8 位）
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="输入新密码"
+                        className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                        确认新密码 *
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={confirmNewPassword}
+                        onChange={(e) => setConfirmNewPassword(e.target.value)}
+                        placeholder="再次输入新密码"
+                        className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="inline-flex items-center gap-2 text-xs text-neutral-500 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={revokeOthersOnChange}
+                        onChange={(e) => setRevokeOthersOnChange(e.target.checked)}
+                      />
+                      修改密码后自动注销其他已登录设备
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={changingPwd}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      {changingPwd ? '提交中...' : '更新密码'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {/* Active Login Sessions & Devices */}
+              <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Monitor className="w-4 h-4 text-sky-500" />
+                    <span className="text-sm font-semibold">活跃登录会话 ({sessions.length})</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={sessionBusyId !== null || sessions.length <= 1}
+                      onClick={() => void handleRevokeOtherSessions(false)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      退出其他全部设备
+                    </button>
+                  </div>
+                </div>
+                <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {sessionsLoading ? (
+                    <div className="py-8 text-center text-xs text-neutral-400">加载会话列表...</div>
+                  ) : sessions.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-neutral-400">暂无活跃刷新会话</div>
+                  ) : (
+                    sessions.map((s) => (
+                      <div
+                        key={s.id}
+                        className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2 font-medium text-neutral-800 dark:text-neutral-200">
+                            <span>{summarizeUserAgent(s.userAgent)}</span>
+                            {s.isCurrent && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 text-[10px] font-semibold">
+                                当前设备
+                              </span>
+                            )}
+                            {s.deviceId && (
+                              <span className="font-mono text-[10px] text-neutral-400">
+                                ID: {s.deviceId}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-neutral-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>IP: {s.ipAddress || 'unknown'}</span>
+                            <span>登录于 {new Date(s.createdAt).toLocaleString('zh-CN')}</span>
+                            <span>有效期至 {new Date(s.expiresAt).toLocaleDateString('zh-CN')}</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={sessionBusyId !== null}
+                          onClick={() => void handleRevokeSession(s)}
+                          className="px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 cursor-pointer shrink-0"
+                        >
+                          {s.isCurrent ? '退出当前' : '踢出设备'}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+
               {/* GitHub Quick Login Account Binding */}
               <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
                 <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2">
@@ -658,10 +1110,10 @@ export function SettingsView({
               <div>
                 <h2 className="text-xl font-bold tracking-tight flex items-center gap-2">
                   <Database className="w-5 h-5 text-sky-500" />
-                  日历订阅与数据导出
+                  数据导入导出与存储管理
                 </h2>
                 <p className="text-xs text-neutral-500 mt-1">
-                  将 Docat 日程同步至外部日历客户端，或随时导出工作区全部 Markdown 与附件备份。
+                  导入 Markdown / Obsidian ZIP 备份、导出全库压缩包、同步日历，并管理 Cloudflare R2 媒体附件。
                 </p>
               </div>
 
@@ -676,6 +1128,306 @@ export function SettingsView({
                   {msg.text}
                 </div>
               )}
+
+              {/* Data Import & Backup Restore */}
+              <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-sky-50 dark:bg-sky-950/50 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                    <FolderArchive className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold">数据导入与备份恢复（Markdown / ZIP）</div>
+                    <div className="text-[11px] text-neutral-400">
+                      支持批量 .md 文件、Docat 导出 ZIP 与 Obsidian Vault 压缩包（含图片附件自动入 R2）
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-5 space-y-4">
+                  <input
+                    ref={mdImportInputRef}
+                    type="file"
+                    accept=".md,.markdown,.txt,text/markdown,text/plain"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const list = Array.from(e.target.files ?? []);
+                      e.target.value = '';
+                      void handleImportMarkdown(list);
+                    }}
+                  />
+                  <input
+                    ref={zipImportInputRef}
+                    type="file"
+                    accept=".zip,application/zip,application/x-zip-compressed"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleImportZip(f);
+                    }}
+                  />
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-neutral-500">导入位置：</span>
+                      <select
+                        value={importParentId}
+                        onChange={(e) => setImportParentId(e.target.value)}
+                        className="rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-1.5 text-xs"
+                      >
+                        <option value="">工作区根目录</option>
+                        {tree.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.icon || '📄'} {d.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => mdImportInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {importing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <FileUp className="w-4 h-4" />
+                      )}
+                      选择 .md 文件导入（可多选）
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => zipImportInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-600 text-white text-xs sm:text-sm font-medium hover:bg-sky-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {importing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <FolderArchive className="w-4 h-4" />
+                      )}
+                      上传 ZIP 压缩包导入
+                    </button>
+                  </div>
+
+                  {lastImportResult && (
+                    <div className="rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200 dark:border-neutral-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-neutral-600 dark:text-neutral-300">
+                        最近导入：文档 {lastImportResult.importedDocs} 篇 · 新增附件{' '}
+                        {lastImportResult.importedAssets} 个
+                        {lastImportResult.deduplicatedAssets > 0
+                          ? ` · 去重复用 ${lastImportResult.deduplicatedAssets} 个`
+                          : ''}
+                        {lastImportResult.skippedEntries > 0
+                          ? ` · 跳过非支持条目 ${lastImportResult.skippedEntries} 个`
+                          : ''}
+                      </span>
+                      {lastImportResult.rootDocIds[0] && (
+                        <button
+                          type="button"
+                          onClick={() => onDocumentsImported(lastImportResult.rootDocIds[0])}
+                          className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline cursor-pointer"
+                        >
+                          打开首篇导入文档 →
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Full Workspace ZIP Export */}
+              <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <Archive className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold">全量数据导出（Markdown + R2 附件 ZIP）</div>
+                    <div className="text-[11px] text-neutral-400">标准开放格式，可随时重新导入恢复</div>
+                  </div>
+                </div>
+
+                <div className="p-5 space-y-4">
+                  <p className="text-xs text-neutral-500 leading-relaxed">
+                    一键将整个工作区的全部文档（完整保留目录层级与 YAML Frontmatter）以及引用的 R2 图片附件打包为标准 ZIP 文件，Markdown 内图片链接会自动重写为本地相对路径，可直接导入 Obsidian、Typora 或重新导回 Docat。
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    {['保留多级目录树', 'YAML Frontmatter 元数据', 'R2 图片自动本地化', 'UTF-8 标准 ZIP'].map(
+                      (tag) => (
+                        <span
+                          key={tag}
+                          className="px-2.5 py-1 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
+                        >
+                          {tag}
+                        </span>
+                      ),
+                    )}
+                  </div>
+                  <div>
+                    <a
+                      href={api.exportWorkspaceZipUrl()}
+                      download
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition"
+                    >
+                      <Download className="w-4 h-4" />
+                      下载全库 ZIP 压缩包
+                    </a>
+                  </div>
+                </div>
+              </section>
+
+              {/* R2 Media Assets & Orphan Garbage Collection */}
+              <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                      <HardDrive className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-semibold">R2 媒体附件与存储清理</div>
+                      <div className="text-[11px] text-neutral-400">
+                        自动检测未被引用的孤儿图片/附件；每日定时任务也会自动回收超过 24 小时的未引用文件
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={assetsLoading}
+                      onClick={() => void loadAssets()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-xs hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${assetsLoading ? 'animate-spin' : ''}`} />
+                      刷新
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cleaningOrphans || !assetSummary || assetSummary.orphanCount === 0}
+                      onClick={() => void handleCleanupOrphans()}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {cleaningOrphans
+                        ? '清理中...'
+                        : `清理未引用附件 (${assetSummary?.orphanCount ?? 0})`}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-5 space-y-4">
+                  {assetSummary && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div className="rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200/80 dark:border-neutral-800 p-3">
+                        <div className="text-neutral-400">附件总数</div>
+                        <div className="text-lg font-bold mt-0.5">{assetSummary.totalCount}</div>
+                      </div>
+                      <div className="rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200/80 dark:border-neutral-800 p-3">
+                        <div className="text-neutral-400">占用空间</div>
+                        <div className="text-lg font-bold mt-0.5">
+                          {formatBytes(assetSummary.totalBytes)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200/80 dark:border-neutral-800 p-3">
+                        <div className="text-neutral-400">未引用附件</div>
+                        <div
+                          className={`text-lg font-bold mt-0.5 ${
+                            assetSummary.orphanCount > 0 ? 'text-amber-600 dark:text-amber-400' : ''
+                          }`}
+                        >
+                          {assetSummary.orphanCount}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200/80 dark:border-neutral-800 p-3">
+                        <div className="text-neutral-400">可回收空间</div>
+                        <div className="text-lg font-bold mt-0.5">
+                          {formatBytes(assetSummary.orphanBytes)}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {assetsLoading ? (
+                    <div className="py-6 text-center text-xs text-neutral-400">正在扫描附件引用...</div>
+                  ) : assetItems.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-neutral-400">
+                      当前工作区尚未上传任何 R2 图片或附件。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="divide-y divide-neutral-100 dark:divide-neutral-800 rounded-xl border border-neutral-200/80 dark:border-neutral-800 overflow-hidden">
+                        {displayedAssets.map((a) => (
+                          <div
+                            key={a.id}
+                            className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-neutral-900"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium truncate max-w-[240px]">
+                                  {a.filename}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-[10px] font-mono text-neutral-500">
+                                  {a.mimeType}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    a.isReferenced
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {a.isReferenced ? `被引用 ${a.refCount} 次` : '未引用'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-neutral-400 mt-0.5">
+                                {formatBytes(a.sizeBytes)} · 上传于{' '}
+                                {new Date(a.createdAt).toLocaleString('zh-CN')}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <a
+                                href={a.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="新标签查看原文件"
+                                className="p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                              <button
+                                type="button"
+                                disabled={deletingAssetId === a.id}
+                                onClick={() => void handleDeleteAsset(a)}
+                                title={a.isReferenced ? '强制删除附件' : '删除未引用附件'}
+                                className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {assetItems.length > 12 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllAssets((v) => !v)}
+                          className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          {showAllAssets
+                            ? '收起部分附件'
+                            : `展开全部 ${assetItems.length} 个附件`}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
 
               {/* iCalendar (.ics) Feed Subscription */}
               <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
@@ -727,51 +1479,12 @@ export function SettingsView({
                   )}
                 </div>
               </section>
-
-              {/* Full Workspace ZIP Export */}
-              <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
-                <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                    <Archive className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold">全量数据导出（Markdown + R2 附件 ZIP）</div>
-                    <div className="text-[11px] text-neutral-400">标准开放格式，真正零厂商锁定</div>
-                  </div>
-                </div>
-
-                <div className="p-5 space-y-4">
-                  <p className="text-xs text-neutral-500 leading-relaxed">
-                    一键将整个工作区的全部文档（完整保留目录层级与 YAML Frontmatter）以及引用的 R2 图片附件打包为标准 ZIP 文件，Markdown 内图片链接会自动重写为本地相对路径，可直接导入 Obsidian、Typora 等本地工具。
-                  </p>
-                  <div className="flex flex-wrap gap-1.5 text-[11px]">
-                    {['保留多级目录树', 'YAML Frontmatter 元数据', 'R2 图片自动本地化', 'UTF-8 标准 ZIP'].map(
-                      (tag) => (
-                        <span
-                          key={tag}
-                          className="px-2.5 py-1 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
-                        >
-                          {tag}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                  <div>
-                    <a
-                      href={api.exportWorkspaceZipUrl()}
-                      download
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition"
-                    >
-                      <Download className="w-4 h-4" />
-                      下载全库 ZIP 压缩包
-                    </a>
-                  </div>
-                </div>
-              </section>
             </div>
           )}
 
-          {effectiveSection === 'invites' && user.role === 'admin' && <AdminInvitesView embedded />}
+          {effectiveSection === 'invites' && user.role === 'admin' && (
+            <AdminInvitesView embedded currentUserId={user.id} />
+          )}
         </div>
       </div>
     </div>
