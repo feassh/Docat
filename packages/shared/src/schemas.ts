@@ -115,6 +115,7 @@ export const updateProfileSchema = z.object({
   timezone: timeZoneSchema.optional(),
   quietHours: quietHoursSchema.nullable().optional(),
   autoRevisionEnabled: z.boolean().optional(),
+  fxRates: z.record(z.string(), z.number().positive().max(1_000_000)).nullable().optional(),
   workspaceName: z.string().min(1, '工作区名称不能为空').max(64).trim().optional(),
   workspaceIcon: z.string().max(16).nullable().optional(),
 });
@@ -195,6 +196,7 @@ export interface UserProfile {
   timezone: string;
   quietHours: z.infer<typeof quietHoursSchema> | null;
   autoRevisionEnabled: boolean;
+  fxRates: Record<string, number> | null;
   calendarFeedToken: string | null;
   calendarFeedUrl: string | null;
   workspaceId: string;
@@ -280,8 +282,47 @@ export interface DocumentTreeNode {
   sortOrder: string;
   tags: string[];
   isFavorite: boolean;
+  isArchived: boolean;
   isPublished: boolean;
   publishSlug: string | null;
+  updatedAt: number;
+}
+
+export interface DocumentTodoItem {
+  docId: string;
+  docTitle: string;
+  docIcon: string | null;
+  lineIndex: number;
+  text: string;
+  checked: boolean;
+}
+
+export interface AncestorPublishInfo {
+  rootDocId: string;
+  rootTitle: string;
+  slug: string;
+  publicUrl: string;
+  isStale: boolean;
+  autoPublish: boolean;
+}
+
+export interface PublishedDocumentSummary {
+  id: string;
+  documentId: string;
+  title: string;
+  icon: string | null;
+  slug: string;
+  publicUrl: string;
+  visibility: 'unlisted' | 'public';
+  includeChildren: boolean;
+  autoPublish: boolean;
+  hasPassword: boolean;
+  expiresAt: number | null;
+  isExpired: boolean;
+  hasUnpublishedChanges: boolean;
+  viewCount: number;
+  lastViewedAt: number | null;
+  publishedAt: number;
   updatedAt: number;
 }
 
@@ -326,6 +367,7 @@ export interface DocumentDetail {
   createdAt: number;
   updatedAt: number;
   publish: PublishInfo | null;
+  ancestorPublish?: AncestorPublishInfo | null;
 }
 
 // ==================== Publish Schemas ====================
@@ -346,6 +388,7 @@ export const publishDocumentSchema = z.object({
   clearPassword: z.boolean().optional(),
   seoTitle: z.string().max(120).nullable().optional(),
   seoDescription: z.string().max(300).nullable().optional(),
+  ogImageAssetId: z.string().uuid().nullable().optional(),
   expiresAt: z.number().int().positive().nullable().optional(),
 });
 
@@ -361,8 +404,10 @@ export interface PublishInfo {
   hasPassword: boolean;
   seoTitle: string | null;
   seoDescription: string | null;
+  ogImageAssetId?: string | null;
   publishedVersion: number;
   hasUnpublishedChanges: boolean;
+  viewCount?: number;
   expiresAt: number | null;
   publishedAt: number;
   updatedAt: number;
@@ -574,6 +619,27 @@ export const snoozeReminderSchema = z.object({
   until: z.number().int().positive().optional(),
 });
 
+export const completeReminderSchema = z.object({
+  mode: z.enum(['occurrence', 'series']).optional(),
+});
+
+export interface GlobalDeliveryLogItem {
+  id: string;
+  source: 'reminder' | 'subscription';
+  targetId: string;
+  targetTitle: string;
+  channelId: string;
+  channelName?: string;
+  channelType?: ChannelType;
+  scheduledAt: number;
+  status: 'queued' | 'sent' | 'failed' | 'deferred';
+  attemptCount: number;
+  responseCode: number | null;
+  errorMessage: string | null;
+  sentAt: number | null;
+  createdAt: number;
+}
+
 export interface ReminderItem {
   id: string;
   workspaceId: string;
@@ -758,3 +824,26 @@ export interface SubscriptionDeliveryLogItem {
   sentAt: number | null;
   createdAt: number;
 }
+
+export interface SubscriptionPaymentItem {
+  id: string;
+  subscriptionId: string;
+  subscriptionName: string;
+  subscriptionIcon: string | null;
+  amount: number;
+  currency: string;
+  amountConverted: number;
+  paidAt: number;
+  note: string | null;
+  createdAt: number;
+}
+
+export interface SubscriptionMonthlySpend {
+  month: string; // YYYY-MM
+  totalConverted: number;
+  paymentCount: number;
+}
+
+export const importSubscriptionsSchema = z.object({
+  items: z.array(createSubscriptionSchema).min(1, '请至少提供 1 条订阅记录').max(200),
+});

@@ -1,14 +1,19 @@
 import type { DocumentTreeNode, TagSummary, UserProfile } from '@docat/shared';
 import {
+  Archive,
+  ArchiveRestore,
   Bell,
   ChevronDown,
   ChevronRight,
+  Copy,
   CreditCard,
   FilePlus2,
+  FolderInput,
   Globe,
   Home,
   LogOut,
   Moon,
+  MoreHorizontal,
   Plus,
   Search,
   Settings,
@@ -18,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import type { ActiveTab } from '../lib/route';
 
 export type { ActiveTab };
@@ -27,6 +32,7 @@ interface SidebarProps {
   user: UserProfile;
   tree: DocumentTreeNode[];
   tags: TagSummary[];
+  channelErrorCount?: number;
   activeTab: ActiveTab;
   activeDocId: string | null;
   darkMode: boolean;
@@ -41,6 +47,9 @@ interface SidebarProps {
     docId: string,
     target: { parentId: string | null; prevSiblingId?: string | null; nextSiblingId?: string | null },
   ) => void;
+  onDuplicateDoc: (docId: string) => void;
+  onArchiveDoc: (docId: string, archived: boolean) => void;
+  onDeleteDoc: (docId: string) => void;
   onOpenSearch: () => void;
   onLogout: () => void;
 }
@@ -51,6 +60,7 @@ export function Sidebar({
   user,
   tree,
   tags,
+  channelErrorCount = 0,
   activeTab,
   activeDocId,
   darkMode,
@@ -62,25 +72,73 @@ export function Sidebar({
   onSelectTag,
   onCreateDoc,
   onMoveDoc,
+  onDuplicateDoc,
+  onArchiveDoc,
+  onDeleteDoc,
   onOpenSearch,
   onLogout,
 }: SidebarProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<{ id: string; pos: DropPosition } | null>(null);
+  const [menuDocId, setMenuDocId] = useState<string | null>(null);
+  const [moveTargetDoc, setMoveTargetDoc] = useState<DocumentTreeNode | null>(null);
+  const [archivedOpen, setArchivedOpen] = useState(false);
 
-  const favorites = useMemo(() => tree.filter((d) => d.isFavorite), [tree]);
+  useEffect(() => {
+    if (!menuDocId) return;
+    const close = () => setMenuDocId(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [menuDocId]);
+
+  const activeTree = useMemo(() => tree.filter((d) => !d.isArchived), [tree]);
+  const archivedDocs = useMemo(() => tree.filter((d) => d.isArchived), [tree]);
+  const favorites = useMemo(() => activeTree.filter((d) => d.isFavorite), [activeTree]);
 
   const childrenMap = useMemo(() => {
+    const activeIds = new Set(activeTree.map((d) => d.id));
     const map = new Map<string | null, DocumentTreeNode[]>();
-    for (const node of tree) {
-      const key = node.parentId ?? null;
+    for (const node of activeTree) {
+      // If parent is archived, display active child at root so it's never orphaned
+      const key = node.parentId && activeIds.has(node.parentId) ? node.parentId : null;
       const list = map.get(key) ?? [];
       list.push(node);
       map.set(key, list);
     }
     return map;
-  }, [tree]);
+  }, [activeTree]);
+
+  // Compute forbidden target parent IDs (self + descendants) for the "Move to..." picker modal
+  const moveForbiddenIds = useMemo(() => {
+    if (!moveTargetDoc) return new Set<string>();
+    const set = new Set<string>([moveTargetDoc.id]);
+    const queue = [moveTargetDoc.id];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const node of tree) {
+        if (node.parentId === curr && !set.has(node.id)) {
+          set.add(node.id);
+          queue.push(node.id);
+        }
+      }
+    }
+    return set;
+  }, [moveTargetDoc, tree]);
+
+  const flatMoveCandidates = useMemo(() => {
+    const out: Array<{ node: DocumentTreeNode; depth: number }> = [];
+    const walk = (pid: string | null, depth: number) => {
+      for (const n of childrenMap.get(pid) ?? []) {
+        if (!moveForbiddenIds.has(n.id)) {
+          out.push({ node: n, depth });
+          walk(n.id, depth + 1);
+        }
+      }
+    };
+    if (moveTargetDoc) walk(null, 0);
+    return out;
+  }, [childrenMap, moveForbiddenIds, moveTargetDoc]);
 
   function toggleExpand(id: string) {
     setExpanded((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }));
@@ -191,10 +249,89 @@ export function Sidebar({
                 setExpanded((prev) => ({ ...prev, [node.id]: true }));
                 onCreateDoc(node.id);
               }}
-              className="opacity-70 md:opacity-0 md:group-hover:opacity-100 p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 transition"
+              className="opacity-70 md:opacity-0 md:group-hover:opacity-100 p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
+
+            <button
+              type="button"
+              title="更多操作"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuDocId((curr) => (curr === node.id ? null : node.id));
+              }}
+              className={`p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 transition cursor-pointer ${
+                menuDocId === node.id ? 'opacity-100 bg-neutral-200 dark:bg-neutral-700' : 'opacity-70 md:opacity-0 md:group-hover:opacity-100'
+              }`}
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+
+            {menuDocId === node.id && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-1 top-full mt-1 z-50 w-40 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl py-1 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuDocId(null);
+                    setExpanded((prev) => ({ ...prev, [node.id]: true }));
+                    onCreateDoc(node.id);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-neutral-400" />
+                  新建子文档
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuDocId(null);
+                    onDuplicateDoc(node.id);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-neutral-400" />
+                  复制文档
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuDocId(null);
+                    setMoveTargetDoc(node);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <FolderInput className="w-3.5 h-3.5 text-neutral-400" />
+                  移动到...
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuDocId(null);
+                    onArchiveDoc(node.id, true);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5 text-neutral-400" />
+                  归档文档
+                </button>
+                <div className="my-1 border-t border-neutral-100 dark:border-neutral-800" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuDocId(null);
+                    onDeleteDoc(node.id);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  移入回收站
+                </button>
+              </div>
+            )}
           </div>
 
           {kids.length > 0 && isExpanded && renderBranch(node.id, depth + 1)}
@@ -347,12 +484,58 @@ export function Sidebar({
           </button>
         </div>
 
-        {tree.length === 0 ? (
+        {activeTree.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-neutral-400">
             还没有文档，点击上方 + 新建
           </div>
         ) : (
           renderBranch(null, 0)
+        )}
+
+        {/* Collapsible Archived Documents Section */}
+        {archivedDocs.length > 0 && (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={() => setArchivedOpen((o) => !o)}
+              className="w-full px-3.5 py-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1">
+                <Archive className="w-3 h-3" />
+                已归档 ({archivedDocs.length})
+              </span>
+              {archivedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+            {archivedOpen && (
+              <div className="mt-0.5 space-y-0.5">
+                {archivedDocs.map((arch) => (
+                  <div
+                    key={arch.id}
+                    onClick={() => onSelectDoc(arch.id)}
+                    className={`group flex items-center gap-1.5 px-3 py-1.5 mx-1.5 rounded-lg text-xs cursor-pointer transition ${
+                      activeTab === 'doc' && activeDocId === arch.id
+                        ? 'bg-neutral-200/80 dark:bg-neutral-800 text-neutral-950 dark:text-white font-medium'
+                        : 'text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800/60'
+                    }`}
+                  >
+                    <span className="shrink-0">{arch.icon || '📄'}</span>
+                    <span className="truncate flex-1">{arch.title}</span>
+                    <button
+                      type="button"
+                      title="取消归档"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onArchiveDoc(arch.id, false);
+                      }}
+                      className="opacity-70 md:opacity-0 md:group-hover:opacity-100 p-0.5 rounded hover:bg-neutral-300/70 dark:hover:bg-neutral-700 cursor-pointer"
+                    >
+                      <ArchiveRestore className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Tags Quick Filter */}
@@ -395,14 +578,24 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => onSelectTab('settings')}
-          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer ${
+          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
             activeTab === 'settings'
               ? 'bg-neutral-200/80 dark:bg-neutral-800 font-medium'
               : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
           }`}
         >
-          <Settings className="w-4 h-4" />
-          设置
+          <span className="flex items-center gap-2">
+            <Settings className="w-4 h-4" />
+            设置
+          </span>
+          {channelErrorCount > 0 && (
+            <span
+              title={`${channelErrorCount} 个推送渠道存在投递异常`}
+              className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-red-500 text-white leading-none"
+            >
+              {channelErrorCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -414,6 +607,71 @@ export function Sidebar({
         </button>
       </div>
     </aside>
+
+    {/* Mobile-Friendly "Move to..." Parent Document Picker Modal */}
+    {moveTargetDoc && (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+        onClick={() => setMoveTargetDoc(null)}
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl overflow-hidden flex flex-col max-h-[75vh]"
+        >
+          <div className="px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2">
+            <div className="text-sm font-semibold truncate">
+              移动「{moveTargetDoc.icon || '📄'} {moveTargetDoc.title}」到...
+            </div>
+            <button
+              type="button"
+              onClick={() => setMoveTargetDoc(null)}
+              className="p-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="overflow-y-auto p-2 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                const docId = moveTargetDoc.id;
+                setMoveTargetDoc(null);
+                onMoveDoc(docId, { parentId: null });
+              }}
+              className={`w-full text-left px-3 py-2 rounded-xl text-sm flex items-center gap-2 cursor-pointer transition ${
+                moveTargetDoc.parentId === null
+                  ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium'
+                  : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <span>🏠</span>
+              <span>工作区根目录</span>
+            </button>
+            {flatMoveCandidates.map(({ node, depth }) => (
+              <button
+                key={node.id}
+                type="button"
+                style={{ paddingLeft: `${12 + depth * 16}px` }}
+                onClick={() => {
+                  const docId = moveTargetDoc.id;
+                  setMoveTargetDoc(null);
+                  setExpanded((prev) => ({ ...prev, [node.id]: true }));
+                  onMoveDoc(docId, { parentId: node.id });
+                }}
+                className={`w-full text-left pr-3 py-2 rounded-xl text-sm flex items-center gap-2 cursor-pointer transition ${
+                  moveTargetDoc.parentId === node.id
+                    ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium'
+                    : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                }`}
+              >
+                <span className="shrink-0">{node.icon || '📄'}</span>
+                <span className="truncate">{node.title}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    )}
     </>
   );
 }

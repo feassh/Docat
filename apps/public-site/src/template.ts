@@ -19,6 +19,13 @@ export interface PublicSubPage {
   updatedAt: number;
 }
 
+export interface PublicSearchEntry {
+  childSlug: string | null;
+  title: string;
+  icon: string | null;
+  excerpt: string;
+}
+
 export interface PublicPageData {
   publishId: string;
   documentId: string;
@@ -32,10 +39,13 @@ export interface PublicPageData {
   passwordHash: string | null;
   seoTitle: string | null;
   seoDescription: string | null;
+  ogImageAssetId?: string | null;
+  coverUrl?: string | null;
   html: string;
   toc: Array<{ id: string; text: string; level: number }>;
   navTree?: PublicNavNode[];
   childPages?: Record<string, PublicSubPage>;
+  searchIndex?: PublicSearchEntry[];
   readingTimeMinutes: number;
   publishedVersion: number;
   expiresAt: number | null;
@@ -73,6 +83,10 @@ const BASE_STYLES = `
   --border: #e5e7eb;
   --accent: #2563eb;
   --code-bg: #f3f4f6;
+  --hl-kw: #7c3aed;
+  --hl-str: #059669;
+  --hl-num: #d97706;
+  --hl-cm: #6b7280;
 }
 [data-theme="dark"] {
   --bg: #111214;
@@ -82,6 +96,10 @@ const BASE_STYLES = `
   --border: #2a2d33;
   --accent: #60a5fa;
   --code-bg: #1f2228;
+  --hl-kw: #c084fc;
+  --hl-str: #34d399;
+  --hl-num: #fbbf24;
+  --hl-cm: #6b7280;
 }
 * { box-sizing: border-box; }
 body {
@@ -140,6 +158,25 @@ body {
   font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--muted); margin-bottom: 10px; padding-left: 8px;
 }
+.tree-search-wrap { margin-bottom: 12px; position: relative; }
+.tree-search {
+  width: 100%; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none;
+}
+.tree-search:focus { border-color: var(--accent); }
+.tree-search-results {
+  margin-top: 6px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); max-height: 260px; overflow-y: auto; display: none;
+}
+.tree-search-results.visible { display: block; }
+.tree-search-item {
+  display: block; padding: 8px 10px; text-decoration: none; color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+.tree-search-item:last-child { border-bottom: none; }
+.tree-search-item:hover { background: var(--surface); }
+.tree-search-title { font-size: 13px; font-weight: 600; }
+.tree-search-excerpt { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
 .tree-link {
   display: flex; align-items: center; gap: 6px;
   text-decoration: none; color: var(--muted);
@@ -151,6 +188,8 @@ body {
 .breadcrumb a { color: var(--muted); text-decoration: none; }
 .breadcrumb a:hover { color: var(--accent); text-decoration: underline; }
 .doc-header { margin-bottom: 32px; border-bottom: 1px solid var(--border); padding-bottom: 24px; }
+.doc-cover { margin-bottom: 24px; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); max-height: 300px; }
+.doc-cover img { width: 100%; height: 260px; object-fit: cover; display: block; }
 .doc-icon { font-size: 42px; line-height: 1; margin-bottom: 14px; }
 .doc-title { margin: 0 0 12px; font-size: 34px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
 .doc-meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); }
@@ -166,10 +205,23 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em;
 }
 .prose pre {
+  position: relative;
   background: var(--code-bg); padding: 16px; border-radius: 10px;
   overflow-x: auto; border: 1px solid var(--border); line-height: 1.55;
 }
 .prose pre code { background: transparent; padding: 0; font-size: 0.86em; }
+.prose pre .copy-code-btn {
+  position: absolute; top: 8px; right: 8px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+  border-radius: 6px; padding: 3px 9px; font-size: 11.5px; cursor: pointer;
+  opacity: 0; transition: opacity 0.15s ease, color 0.15s ease;
+}
+.prose pre:hover .copy-code-btn, .prose pre .copy-code-btn:focus { opacity: 1; }
+.prose pre .copy-code-btn:hover { color: var(--text); border-color: var(--accent); }
+.hl-kw { color: var(--hl-kw); font-weight: 500; }
+.hl-str { color: var(--hl-str); }
+.hl-num { color: var(--hl-num); }
+.hl-cm { color: var(--hl-cm); font-style: italic; }
 .prose blockquote {
   margin: 1.2em 0; padding: 12px 16px; border-left: 4px solid var(--border);
   background: var(--surface); border-radius: 0 8px 8px 0; color: var(--text);
@@ -211,6 +263,7 @@ export function renderPublicPageHtml(
   root: PublicPageData,
   siteName: string,
   activeChildSlug: string | null = null,
+  baseOrigin = '',
 ): string {
   const activeSub = activeChildSlug ? root.childPages?.[activeChildSlug] : undefined;
   const pageTitle = activeSub ? activeSub.title : root.title;
@@ -229,6 +282,21 @@ export function renderPublicPageHtml(
 
   const navTree = root.includeChildren && root.navTree && root.navTree.length > 1 ? root.navTree : [];
   const hasTree = navTree.length > 0;
+  const searchEntries =
+    hasTree && root.searchIndex && root.searchIndex.length > 0
+      ? root.searchIndex
+      : hasTree
+        ? navTree.map((n) => ({
+            childSlug: n.childSlug,
+            title: n.title,
+            icon: n.icon,
+            excerpt: '',
+          }))
+        : [];
+  const absOgImage =
+    root.coverUrl && baseOrigin
+      ? `${baseOrigin.replace(/\/$/, '')}${root.coverUrl}`
+      : root.coverUrl || null;
 
   const pageHref = (node: PublicNavNode) =>
     node.childSlug
@@ -237,6 +305,10 @@ export function renderPublicPageHtml(
 
   const treeHtml = hasTree
     ? `<aside class="tree-sidebar" id="treeSidebar">
+        <div class="tree-search-wrap">
+          <input class="tree-search" id="treeSearchInput" type="search" placeholder="搜索本知识库..." autocomplete="off" />
+          <div class="tree-search-results" id="treeSearchResults"></div>
+        </div>
         <div class="tree-heading">知识库目录</div>
         <nav>
           ${navTree
@@ -320,6 +392,7 @@ export function renderPublicPageHtml(
   <meta property="og:title" content="${title}" />
   <meta property="og:description" content="${desc}" />
   <meta property="og:type" content="article" />
+  ${absOgImage ? `<meta property="og:image" content="${escapeHtml(absOgImage)}" />\n  <meta name="twitter:card" content="summary_large_image" />` : ''}
   <style>${BASE_STYLES}</style>
   <script>
     (function(){
@@ -343,6 +416,7 @@ export function renderPublicPageHtml(
     <article>
       ${breadcrumbHtml}
       <div class="doc-header">
+        ${!activeSub && root.coverUrl ? `<div class="doc-cover"><img src="${escapeHtml(root.coverUrl)}" alt="${escapeHtml(pageTitle)}" /></div>` : ''}
         ${pageIcon ? `<div class="doc-icon">${escapeHtml(pageIcon)}</div>` : ''}
         <h1 class="doc-title">${escapeHtml(pageTitle)}</h1>
         <div class="doc-meta">
@@ -361,6 +435,14 @@ export function renderPublicPageHtml(
     </article>
     ${tocHtml}
   </main>
+  ${
+    hasTree && searchEntries.length > 0
+      ? `<script type="application/json" id="docatSearchIndex">${JSON.stringify({
+          slug: root.slug,
+          items: searchEntries,
+        }).replace(/</g, '\\u003c')}</script>`
+      : ''
+  }
   <script>
     document.getElementById('themeToggle').addEventListener('click', function() {
       var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -373,6 +455,62 @@ export function renderPublicPageHtml(
       navBtn.addEventListener('click', function() {
         var el = document.getElementById('treeSidebar');
         if (el) el.classList.toggle('open');
+      });
+    }
+    document.querySelectorAll('.prose pre').forEach(function(pre) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy-code-btn';
+      btn.textContent = '复制';
+      btn.addEventListener('click', function() {
+        var code = pre.querySelector('code');
+        var text = code ? code.textContent || '' : pre.textContent || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function() {
+            btn.textContent = '已复制 ✓';
+            setTimeout(function() { btn.textContent = '复制'; }, 1600);
+          });
+        }
+      });
+      pre.appendChild(btn);
+    });
+    var searchInput = document.getElementById('treeSearchInput');
+    var searchResults = document.getElementById('treeSearchResults');
+    var indexEl = document.getElementById('docatSearchIndex');
+    if (searchInput && searchResults && indexEl) {
+      var indexData = JSON.parse(indexEl.textContent || '{}');
+      var items = indexData.items || [];
+      var rootSlug = indexData.slug || '';
+      function esc(s) {
+        return String(s).replace(/[&<>"']/g, function(ch) {
+          return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] || ch;
+        });
+      }
+      searchInput.addEventListener('input', function() {
+        var q = searchInput.value.trim().toLowerCase();
+        if (!q) {
+          searchResults.innerHTML = '';
+          searchResults.classList.remove('visible');
+          return;
+        }
+        var matches = items.filter(function(it) {
+          return (it.title || '').toLowerCase().indexOf(q) !== -1 ||
+                 (it.excerpt || '').toLowerCase().indexOf(q) !== -1;
+        }).slice(0, 10);
+        if (matches.length === 0) {
+          searchResults.innerHTML = '<div style="padding:10px;font-size:12px;color:var(--muted)">未找到匹配页面</div>';
+        } else {
+          searchResults.innerHTML = matches.map(function(it) {
+            var href = it.childSlug
+              ? '/p/' + encodeURIComponent(rootSlug) + '/' + encodeURIComponent(it.childSlug)
+              : '/p/' + encodeURIComponent(rootSlug);
+            return '<a class="tree-search-item" href="' + href + '">'
+              + '<div class="tree-search-title">' + esc(it.icon || '📄') + ' ' + esc(it.title) + '</div>'
+              + (it.excerpt ? '<div class="tree-search-excerpt">' + esc(it.excerpt.slice(0, 90)) + '</div>' : '')
+              + '</a>';
+          }).join('');
+        }
+        searchResults.classList.add('visible');
       });
     }
   </script>

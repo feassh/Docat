@@ -221,6 +221,29 @@ export function App() {
     await loadWorkspaceData();
   }
 
+  async function handleDuplicateDoc(docId: string) {
+    const copy = await api.duplicateDocument(docId);
+    await loadWorkspaceData();
+    setMobileMenuOpen(false);
+    navigate({ tab: 'doc', docId: copy.id, settingsSection: 'general' });
+  }
+
+  async function handleArchiveDoc(docId: string, archived: boolean) {
+    const detail = await api.getDocument(docId);
+    await api.updateDocument(docId, { isArchived: archived, version: detail.version });
+    await loadWorkspaceData();
+  }
+
+  async function handleDeleteDoc(docId: string) {
+    const target = tree.find((d) => d.id === docId);
+    if (!confirm(`确定将「${target?.title ?? '此文档'}」（及其所有子文档）移入回收站吗？`)) return;
+    await api.deleteDocument(docId, false);
+    await loadWorkspaceData();
+    if (activeDocId === docId) {
+      navigate(HOME_ROUTE, 'replace');
+    }
+  }
+
   async function handleLogout() {
     await api.logout();
     setUser(null);
@@ -246,6 +269,7 @@ export function App() {
   }
 
   const showSharedMobileBar = !(activeTab === 'doc' && activeDocId);
+  const channelErrorCount = channels.filter((c) => Boolean(c.lastError)).length;
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-white dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
@@ -253,6 +277,7 @@ export function App() {
         user={user}
         tree={tree}
         tags={tags}
+        channelErrorCount={channelErrorCount}
         activeTab={activeTab}
         activeDocId={activeDocId}
         darkMode={darkMode}
@@ -264,6 +289,9 @@ export function App() {
         onSelectTag={(tag) => openSearch({ tag })}
         onCreateDoc={(pid) => void handleCreateDoc(pid)}
         onMoveDoc={(id, t) => void handleMoveDoc(id, t)}
+        onDuplicateDoc={(id) => void handleDuplicateDoc(id)}
+        onArchiveDoc={(id, arch) => void handleArchiveDoc(id, arch)}
+        onDeleteDoc={(id) => void handleDeleteDoc(id)}
         onOpenSearch={() => openSearch()}
         onLogout={() => void handleLogout()}
       />
@@ -306,6 +334,7 @@ export function App() {
             onSelectTag={(tag) => openSearch({ tag })}
             onNavigateTab={(tab) => handleSelectTab(tab)}
             onOpenChannelSettings={() => openSettings('channels')}
+            onOpenPublishedSettings={() => openSettings('published')}
           />
         )}
 
@@ -313,6 +342,7 @@ export function App() {
           (activeDocId ? (
             <DocumentWorkspace
               docId={activeDocId}
+              docs={tree}
               userTimezone={user.timezone}
               autoRevisionEnabled={user.autoRevisionEnabled}
               channels={channels}
@@ -361,6 +391,7 @@ export function App() {
             channels={channels}
             onOpenDoc={handleOpenDoc}
             onOpenChannelSettings={() => openSettings('channels')}
+            onUserUpdated={(u) => setUser(u)}
           />
         )}
 
@@ -373,6 +404,7 @@ export function App() {
             onSelectSection={(sec) => navigate({ tab: 'settings', docId: null, settingsSection: sec })}
             onUpdated={(u) => setUser(u)}
             onChannelsChanged={() => void loadWorkspaceData()}
+            onOpenDoc={handleOpenDoc}
             onDocumentsImported={async (firstDocId) => {
               await loadWorkspaceData();
               if (firstDocId) {
@@ -400,6 +432,7 @@ export function App() {
           tags={tags}
           onClose={() => setSearchOpen(false)}
           onSelectDoc={handleOpenDoc}
+          onNavigateTab={(tab) => handleSelectTab(tab)}
         />
       )}
     </div>

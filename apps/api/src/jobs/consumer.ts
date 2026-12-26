@@ -6,7 +6,7 @@ import {
 } from '@docat/db';
 import { decryptJson, dispatchNotification } from '@docat/notify';
 import type { ChannelType, NotifyQueueMessage } from '@docat/shared';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import type { Env } from '../env.js';
 import { buildAdapterRuntimeCtx, getEncryptionKey } from '../routes/channels.js';
 
@@ -125,10 +125,34 @@ export async function processSingleDelivery(
   });
 
   if (!shouldRetry) {
+    const errText = result.errorMessage ?? '推送投递失败';
+
+    // Check if the last 5 deliveries on this channel all permanently failed -> auto-pause channel
+    const [recentRem, recentSub] = await Promise.all([
+      db
+        .select({ status: reminderDeliveries.status, createdAt: reminderDeliveries.createdAt })
+        .from(reminderDeliveries)
+        .where(eq(reminderDeliveries.channelId, channel.id))
+        .orderBy(desc(reminderDeliveries.createdAt))
+        .limit(5),
+      db
+        .select({ status: subscriptionDeliveries.status, createdAt: subscriptionDeliveries.createdAt })
+        .from(subscriptionDeliveries)
+        .where(eq(subscriptionDeliveries.channelId, channel.id))
+        .orderBy(desc(subscriptionDeliveries.createdAt))
+        .limit(5),
+    ]);
+    const recentCombined = [...recentRem, ...recentSub]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 5);
+    const shouldAutoPause =
+      recentCombined.length >= 5 && recentCombined.every((r) => r.status === 'failed');
+
     await db
       .update(notificationChannels)
       .set({
-        lastError: result.errorMessage ?? '推送投递失败',
+        ...(shouldAutoPause ? { isEnabled: 0 } : {}),
+        lastError: shouldAutoPause ? `连续 5 次投递失败已自动暂停：${errText}` : errText,
         updatedAt: now,
       })
       .where(eq(notificationChannels.id, channel.id));

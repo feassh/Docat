@@ -183,6 +183,7 @@ async function buildUserProfile(
     timezone: userRow.timezone,
     quietHours: userRow.quietHoursJson ? JSON.parse(userRow.quietHoursJson) : null,
     autoRevisionEnabled: Boolean(userRow.autoRevisionEnabled),
+    fxRates: userRow.fxRatesJson ? JSON.parse(userRow.fxRatesJson) : null,
     calendarFeedToken: token,
     calendarFeedUrl: token ? `${origin}/api/v1/calendar/${token}.ics` : null,
     workspaceId: workspace.id,
@@ -803,6 +804,9 @@ authRoutes.patch('/me', requireAuth, async (c) => {
   }
   if (input.autoRevisionEnabled !== undefined) {
     patch.autoRevisionEnabled = input.autoRevisionEnabled ? 1 : 0;
+  }
+  if (input.fxRates !== undefined) {
+    patch.fxRatesJson = input.fxRates ? JSON.stringify(input.fxRates) : null;
   }
 
   await db.update(users).set(patch).where(eq(users.id, userId));

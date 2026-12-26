@@ -9,6 +9,7 @@ import {
 } from '@docat/db';
 import {
   ErrorCodes,
+  completeReminderSchema,
   computeNextTriggerAt,
   createReminderSchema,
   generateId,
@@ -299,12 +300,23 @@ reminderRoutes.patch('/:id', async (c) => {
   return ok(c, hydrated!);
 });
 
-// 4. Mark completed
+// 4. Mark completed (for recurring RRULE reminders, defaults to advancing to next occurrence unless mode === 'series')
 reminderRoutes.post('/:id/complete', async (c) => {
   const { workspaceId, userId } = getAuth(c);
   const id = c.req.param('id');
   const db = createDb(c.env.DB);
   const now = Date.now();
+
+  let mode: 'occurrence' | 'series' = 'occurrence';
+  try {
+    const raw = await c.req.json();
+    const parsed = completeReminderSchema.safeParse(raw);
+    if (parsed.success && parsed.data.mode) {
+      mode = parsed.data.mode;
+    }
+  } catch {
+    // Empty body is valid -> default mode
+  }
 
   const existing = await db.query.reminders.findFirst({
     where: and(
@@ -318,12 +330,34 @@ reminderRoutes.post('/:id/complete', async (c) => {
     throw new AppError(404, ErrorCodes.NOT_FOUND, '提醒不存在');
   }
 
+  let nextStatus: 'active' | 'completed' = 'completed';
+  let nextTriggerAt: number | null = null;
+  let nextLastTriggeredAt = existing.lastTriggeredAt;
+
+  if (existing.rrule && mode === 'occurrence') {
+    const anchorAfter = Math.max(existing.nextTriggerAt ?? now, now);
+    const upcoming = computeNextTriggerAt({
+      startAt: existing.startAt,
+      timezone: existing.timezone,
+      rrule: existing.rrule,
+      advanceMinutes: existing.advanceMinutes,
+      afterUtcMs: anchorAfter,
+      inclusive: false,
+    });
+    if (upcoming) {
+      nextStatus = 'active';
+      nextTriggerAt = upcoming;
+      nextLastTriggeredAt = now;
+    }
+  }
+
   const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
   await db
     .update(reminders)
     .set({
-      status: 'completed',
-      nextTriggerAt: null,
+      status: nextStatus,
+      nextTriggerAt,
+      lastTriggeredAt: nextLastTriggeredAt,
       version: existing.version + 1,
       syncSeq,
       updatedAt: now,

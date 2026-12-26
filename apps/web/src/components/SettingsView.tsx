@@ -4,6 +4,7 @@ import type {
   ChannelSummary,
   DocumentTreeNode,
   ImportResult,
+  PublishedDocumentSummary,
   SessionItem,
   UserProfile,
 } from '@docat/shared';
@@ -14,15 +15,19 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
   ExternalLink,
   FileUp,
   FolderArchive,
+  FolderTree,
   Github,
+  Globe,
   HardDrive,
   History,
   KeyRound,
   Link2,
   Loader2,
+  Lock,
   LogOut,
   Monitor,
   MoonStar,
@@ -51,6 +56,7 @@ interface SettingsViewProps {
   onSelectSection: (section: SettingsSection) => void;
   onUpdated: (user: UserProfile) => void;
   onChannelsChanged: () => void;
+  onOpenDoc?: (docId: string) => void;
   onDocumentsImported: (firstDocId?: string) => void;
   onForceLogout: () => void;
 }
@@ -104,7 +110,7 @@ interface NavItem {
   desc: string;
   icon: ReactNode;
   badge?: string;
-  badgeTone?: 'neutral' | 'emerald' | 'amber' | 'indigo';
+  badgeTone?: 'neutral' | 'emerald' | 'amber' | 'indigo' | 'red';
 }
 
 export function SettingsView({
@@ -115,6 +121,7 @@ export function SettingsView({
   onSelectSection,
   onUpdated,
   onChannelsChanged,
+  onOpenDoc,
   onDocumentsImported,
   onForceLogout,
 }: SettingsViewProps) {
@@ -162,11 +169,19 @@ export function SettingsView({
   const [deletingAssetId, setDeletingAssetId] = useState<string | null>(null);
   const [showAllAssets, setShowAllAssets] = useState(false);
 
+  // Published Pages Manager State
+  const [publishedItems, setPublishedItems] = useState<PublishedDocumentSummary[]>([]);
+  const [publishedLoading, setPublishedLoading] = useState(false);
+  const [pubActionId, setPubActionId] = useState<string | null>(null);
+  const [copiedPubId, setCopiedPubId] = useState<string | null>(null);
+
   const effectiveSection: SettingsSection =
     activeSection === 'invites' && user.role !== 'admin' ? 'general' : activeSection;
 
   const githubAccount = user.linkedAccounts.find((a) => a.provider === 'github') ?? null;
   const enabledChannelsCount = channels.filter((c) => c.isEnabled).length;
+  const errorChannelsCount = channels.filter((c) => Boolean(c.lastError)).length;
+  const publishedCount = tree.filter((d) => d.isPublished).length;
 
   useEffect(() => {
     setDisplayName(user.displayName);
@@ -205,13 +220,27 @@ export function SettingsView({
     }
   }, []);
 
+  const loadPublished = useCallback(async () => {
+    setPublishedLoading(true);
+    try {
+      const res = await api.getPublishedDocuments();
+      setPublishedItems(res.items);
+    } catch {
+      // non-blocking
+    } finally {
+      setPublishedLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (effectiveSection === 'general') {
       void loadSessions();
     } else if (effectiveSection === 'data') {
       void loadAssets();
+    } else if (effectiveSection === 'published') {
+      void loadPublished();
     }
-  }, [effectiveSection, loadSessions, loadAssets]);
+  }, [effectiveSection, loadSessions, loadAssets, loadPublished]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -464,6 +493,43 @@ export function SettingsView({
     setTimeout(() => setCopiedIcs(false), 1800);
   }
 
+  async function handleRepublishSummary(item: PublishedDocumentSummary) {
+    setPubActionId(item.id);
+    setMsg(null);
+    try {
+      await api.publishDocument(item.documentId, {
+        slug: item.slug,
+        visibility: item.visibility,
+        includeChildren: item.includeChildren,
+        autoPublish: item.autoPublish,
+        expiresAt: item.expiresAt,
+      });
+      setMsg({ ok: true, text: `已同步更新公开页面「${item.title}」` });
+      await loadPublished();
+      onChannelsChanged();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '更新快照失败' });
+    } finally {
+      setPubActionId(null);
+    }
+  }
+
+  async function handleUnpublishSummary(item: PublishedDocumentSummary) {
+    if (!confirm(`确定取消发布「${item.title}」吗？公开链接 /p/${item.slug} 将立即失效。`)) return;
+    setPubActionId(item.id);
+    setMsg(null);
+    try {
+      await api.unpublishDocument(item.documentId);
+      setMsg({ ok: true, text: `已取消发布「${item.title}」` });
+      await loadPublished();
+      onChannelsChanged();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiClientError ? err.message : '取消发布失败' });
+    } finally {
+      setPubActionId(null);
+    }
+  }
+
   const personalNav: NavItem[] = [
     {
       id: 'general',
@@ -476,10 +542,24 @@ export function SettingsView({
       id: 'channels',
       label: '推送渠道',
       shortLabel: '推送渠道',
-      desc: '10 大平台消息推送与测试',
+      desc: '10 大平台推送与投递监控',
       icon: <Send className="w-4 h-4 shrink-0 text-emerald-500" />,
-      badge: channels.length > 0 ? `${enabledChannelsCount}/${channels.length}` : '未配置',
-      badgeTone: channels.length > 0 ? 'emerald' : 'amber',
+      badge:
+        errorChannelsCount > 0
+          ? `${errorChannelsCount} 异常`
+          : channels.length > 0
+            ? `${enabledChannelsCount}/${channels.length}`
+            : '未配置',
+      badgeTone: errorChannelsCount > 0 ? 'red' : channels.length > 0 ? 'emerald' : 'amber',
+    },
+    {
+      id: 'published',
+      label: '已发布页面',
+      shortLabel: '已发布',
+      desc: '公开知识库管理与访问统计',
+      icon: <Globe className="w-4 h-4 shrink-0 text-indigo-500" />,
+      badge: publishedCount > 0 ? String(publishedCount) : undefined,
+      badgeTone: 'indigo',
     },
     {
       id: 'data',
@@ -516,13 +596,15 @@ export function SettingsView({
   function renderBadge(item: NavItem) {
     if (!item.badge) return null;
     const toneClass =
-      item.badgeTone === 'emerald'
-        ? 'bg-emerald-100/80 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-        : item.badgeTone === 'amber'
-          ? 'bg-amber-100/80 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-          : item.badgeTone === 'indigo'
-            ? 'bg-indigo-100/80 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-            : 'bg-neutral-200/70 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300';
+      item.badgeTone === 'red'
+        ? 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300'
+        : item.badgeTone === 'emerald'
+          ? 'bg-emerald-100/80 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+          : item.badgeTone === 'amber'
+            ? 'bg-amber-100/80 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+            : item.badgeTone === 'indigo'
+              ? 'bg-indigo-100/80 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+              : 'bg-neutral-200/70 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300';
     return (
       <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0 ${toneClass}`}>
         {item.badge}
@@ -1103,6 +1185,171 @@ export function SettingsView({
               quietHoursSummary={quietHoursSummary}
               onJumpToQuietHours={() => onSelectSection('general')}
             />
+          )}
+
+          {effectiveSection === 'published' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-xl font-bold tracking-tight flex items-center gap-2">
+                    <Globe className="w-5 h-5 text-indigo-500" />
+                    已发布公开页面 ({publishedItems.length})
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-1">
+                    集中查看所有公开发布的单页与知识库子树、访问量 (PV)、过期与待同步状态。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={publishedLoading}
+                  onClick={() => void loadPublished()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${publishedLoading ? 'animate-spin' : ''}`} />
+                  刷新状态
+                </button>
+              </div>
+
+              {msg && (
+                <div
+                  className={`rounded-xl border px-4 py-2.5 text-sm ${
+                    msg.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {msg.text}
+                </div>
+              )}
+
+              {publishedLoading ? (
+                <div className="py-12 text-center text-xs text-neutral-400">加载已发布页面...</div>
+              ) : publishedItems.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900/50 py-14 text-center">
+                  <Globe className="w-8 h-8 text-neutral-300 mx-auto mb-2" />
+                  <div className="text-sm font-medium text-neutral-600 dark:text-neutral-300">
+                    还没有公开发布的页面
+                  </div>
+                  <p className="text-xs text-neutral-400 mt-1">
+                    打开任意文档并点击右上角「发布」，即可通过 Cloudflare KV 全球加速分享。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {publishedItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenDoc?.(item.documentId)}
+                            className="font-semibold text-sm hover:text-indigo-600 dark:hover:text-indigo-400 truncate max-w-[260px] cursor-pointer"
+                          >
+                            {item.icon || '📄'} {item.title}
+                          </button>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                              item.visibility === 'public'
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400'
+                            }`}
+                          >
+                            {item.visibility === 'public' ? '公开 SEO' : '仅持链访问'}
+                          </span>
+                          {item.includeChildren && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                              <FolderTree className="w-3 h-3" />
+                              整棵知识库
+                            </span>
+                          )}
+                          {item.hasPassword && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                              <Lock className="w-3 h-3" />
+                              密码保护
+                            </span>
+                          )}
+                          {item.isExpired && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                              已过期
+                            </span>
+                          )}
+                          {item.hasUnpublishedChanges && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
+                              有未同步改动
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-500">
+                          <span className="font-mono text-[11px] truncate max-w-[280px]">
+                            /p/{item.slug}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Eye className="w-3.5 h-3.5 text-neutral-400" />
+                            {item.viewCount} 次访问
+                          </span>
+                          <span>更新于 {new Date(item.updatedAt).toLocaleString('zh-CN')}</span>
+                          {item.expiresAt && (
+                            <span>过期：{new Date(item.expiresAt).toLocaleDateString('zh-CN')}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <a
+                          href={`${item.publicUrl}?preview=1`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-xs hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          打开
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(item.publicUrl);
+                            setCopiedPubId(item.id);
+                            setTimeout(() => setCopiedPubId(null), 1600);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-xs hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                        >
+                          {copiedPubId === item.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-500" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedPubId === item.id ? '已复制' : '复制'}
+                        </button>
+                        {item.hasUnpublishedChanges && (
+                          <button
+                            type="button"
+                            disabled={pubActionId === item.id}
+                            onClick={() => void handleRepublishSummary(item)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-medium hover:bg-sky-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${pubActionId === item.id ? 'animate-spin' : ''}`} />
+                            更新快照
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={pubActionId === item.id}
+                          onClick={() => void handleUnpublishSummary(item)}
+                          className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 cursor-pointer"
+                          title="取消发布"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
 
           {effectiveSection === 'data' && (

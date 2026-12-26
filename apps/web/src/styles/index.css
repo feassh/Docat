@@ -188,3 +188,21 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+.dark .docat-editor .ProseMirror a {
+  color: #60a5fa;
+}
+
+@keyframes docatAnchorFlash {
+  0% {
+    background-color: rgba(99, 102, 241, 0.28);
+    border-radius: 6px;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.docat-anchor-flash {
+  animation: docatAnchorFlash 1.8s ease-out;
+}

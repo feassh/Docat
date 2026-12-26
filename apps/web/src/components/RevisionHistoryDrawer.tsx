@@ -1,11 +1,12 @@
 import type { DocumentDetail, DocumentRevisionItem } from '@docat/shared';
-import { Camera, History, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { Camera, GitCompareArrows, History, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiClientError } from '../lib/api';
 
 interface RevisionHistoryDrawerProps {
   docId: string;
   docTitle: string;
+  currentContentMd?: string;
   autoRevisionEnabled?: boolean;
   onOpenSettings?: () => void;
   onClose: () => void;
@@ -19,9 +20,95 @@ const REASON_LABELS: Record<DocumentRevisionItem['reason'], string> = {
   conflict: '冲突备份',
 };
 
+interface DiffLine {
+  type: 'same' | 'add' | 'del';
+  text: string;
+}
+
+function computeLineDiff(oldText: string, newText: string): {
+  lines: DiffLine[];
+  added: number;
+  removed: number;
+} {
+  const a = oldText.split('\n');
+  const b = newText.split('\n');
+
+  // Guard quadratic DP for very large documents
+  if (a.length * b.length > 250_000) {
+    const out: DiffLine[] = [];
+    const maxLen = Math.max(a.length, b.length);
+    let added = 0;
+    let removed = 0;
+    for (let i = 0; i < maxLen; i++) {
+      if (a[i] === b[i]) {
+        out.push({ type: 'same', text: a[i] ?? '' });
+      } else {
+        if (i < a.length) {
+          out.push({ type: 'del', text: a[i]! });
+          removed++;
+        }
+        if (i < b.length) {
+          out.push({ type: 'add', text: b[i]! });
+          added++;
+        }
+      }
+    }
+    return { lines: out, added, removed };
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i]![j] = dp[i + 1]![j + 1]! + 1;
+      } else {
+        dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      }
+    }
+  }
+
+  const lines: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  let added = 0;
+  let removed = 0;
+
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      lines.push({ type: 'same', text: a[i]! });
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      lines.push({ type: 'del', text: a[i]! });
+      removed++;
+      i++;
+    } else {
+      lines.push({ type: 'add', text: b[j]! });
+      added++;
+      j++;
+    }
+  }
+  while (i < m) {
+    lines.push({ type: 'del', text: a[i]! });
+    removed++;
+    i++;
+  }
+  while (j < n) {
+    lines.push({ type: 'add', text: b[j]! });
+    added++;
+    j++;
+  }
+
+  return { lines, added, removed };
+}
+
 export function RevisionHistoryDrawer({
   docId,
   docTitle,
+  currentContentMd,
   autoRevisionEnabled = false,
   onOpenSettings,
   onClose,
@@ -32,6 +119,7 @@ export function RevisionHistoryDrawer({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [previewMd, setPreviewMd] = useState<string>('');
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<'raw' | 'diff'>('raw');
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,6 +162,11 @@ export function RevisionHistoryDrawer({
   useEffect(() => {
     void loadList(true);
   }, [loadList]);
+
+  const diffResult = useMemo(() => {
+    if (viewMode !== 'diff' || currentContentMd === undefined) return null;
+    return computeLineDiff(previewMd, currentContentMd);
+  }, [viewMode, previewMd, currentContentMd]);
 
   async function handleSaveManualSnapshot() {
     setBusy(true);
@@ -255,8 +348,44 @@ export function RevisionHistoryDrawer({
             )}
           </div>
 
-          {/* Revision Markdown Preview */}
+          {/* Revision Preview / Diff */}
           <div className="md:col-span-2 flex flex-col min-h-0">
+            {selectedRev && currentContentMd !== undefined && (
+              <div className="px-4 sm:px-5 py-2.5 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 bg-neutral-50/40 dark:bg-neutral-950/30">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('raw')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition ${
+                      viewMode === 'raw'
+                        ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
+                        : 'text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    快照原文
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('diff')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition ${
+                      viewMode === 'diff'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    <GitCompareArrows className="w-3.5 h-3.5" />
+                    与当前内容对比 (Diff)
+                  </button>
+                </div>
+                {viewMode === 'diff' && diffResult && (
+                  <div className="text-[11px] font-mono flex items-center gap-2">
+                    <span className="text-emerald-600 dark:text-emerald-400">+{diffResult.added} 行（当前新增）</span>
+                    <span className="text-red-600 dark:text-red-400">-{diffResult.removed} 行（仅在快照中）</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto p-4 sm:p-5">
               {!selectedId ? (
                 <div className="h-full flex items-center justify-center text-xs text-neutral-400">
@@ -265,6 +394,32 @@ export function RevisionHistoryDrawer({
               ) : previewLoading ? (
                 <div className="h-full flex items-center justify-center text-xs text-neutral-400 gap-2">
                   <Loader2 className="w-4 h-4 animate-spin" /> 正在从 R2 加载快照...
+                </div>
+              ) : viewMode === 'diff' && diffResult ? (
+                <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 overflow-hidden font-mono text-xs leading-relaxed">
+                  {diffResult.added === 0 && diffResult.removed === 0 ? (
+                    <div className="p-6 text-center text-neutral-400">
+                      此历史快照与当前编辑内容完全一致，无差异。
+                    </div>
+                  ) : (
+                    diffResult.lines.map((line, idx) => (
+                      <div
+                        key={idx}
+                        className={`px-3 py-0.5 whitespace-pre-wrap break-all ${
+                          line.type === 'add'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                            : line.type === 'del'
+                              ? 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                              : 'text-neutral-600 dark:text-neutral-400'
+                        }`}
+                      >
+                        <span className="inline-block w-4 select-none opacity-60">
+                          {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
+                        </span>
+                        {line.text || ' '}
+                      </div>
+                    ))
+                  )}
                 </div>
               ) : (
                 <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200 dark:border-neutral-800 rounded-xl p-4">

@@ -149,6 +149,16 @@ async function loadPublicPage(
   if (!doc) return null;
 
   const author = await db.query.users.findFirst({ where: eq(users.id, doc.createdBy) });
+  const effectiveOgId = pub.ogImageAssetId ?? doc.coverAssetId ?? null;
+  let coverUrl: string | null = null;
+  if (effectiveOgId) {
+    const allowedOg = await db.query.publishedAssets.findFirst({
+      where: and(eq(publishedAssets.publishId, pub.id), eq(publishedAssets.assetId, effectiveOgId)),
+    });
+    if (allowedOg) {
+      coverUrl = `/p-assets/${pub.id}/${effectiveOgId}`;
+    }
+  }
 
   const payload: PublicPageData = {
     publishId: pub.id,
@@ -163,6 +173,8 @@ async function loadPublicPage(
     passwordHash: pub.passwordHash,
     seoTitle: pub.seoTitle,
     seoDescription: pub.seoDescription,
+    ogImageAssetId: coverUrl ? effectiveOgId : null,
+    coverUrl,
     html: pub.snapshotHtml ?? '',
     toc: pub.snapshotTocJson ? JSON.parse(pub.snapshotTocJson) : [],
     readingTimeMinutes: pub.readingTimeMinutes,
@@ -227,7 +239,30 @@ async function servePublishedPage(
     }
   }
 
-  const html = renderPublicPageHtml(page, siteName, childSlug);
+  const baseOrigin = (c.env.PUBLIC_BASE_URL || new URL(c.req.url).origin).replace(/\/$/, '');
+  const html = renderPublicPageHtml(page, siteName, childSlug, baseOrigin);
+
+  // Lightweight asynchronous PV tracking (skip preview mode & obvious bots)
+  const ua = c.req.header('User-Agent') || '';
+  if (!preview && !/bot|spider|crawler|slurp|facebookexternalhit/i.test(ua)) {
+    const bumpView = async () => {
+      try {
+        await c.env.DB.prepare(
+          'UPDATE published_documents SET view_count = view_count + 1, last_viewed_at = ? WHERE id = ?',
+        )
+          .bind(Date.now(), page.publishId)
+          .run();
+      } catch {
+        // non-fatal analytics failure
+      }
+    };
+    try {
+      c.executionCtx.waitUntil(bumpView());
+    } catch {
+      await bumpView();
+    }
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy':

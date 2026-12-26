@@ -1,5 +1,6 @@
 import {
   CURRENCY_SYMBOLS,
+  DEFAULT_FX_RATES_TO_USD,
   SUPPORTED_CURRENCIES,
   type BillingCycle,
   type ChannelSummary,
@@ -7,12 +8,17 @@ import {
   type SubscriptionAnalytics,
   type SubscriptionDeliveryLogItem,
   type SubscriptionItem,
+  type SubscriptionMonthlySpend,
+  type SubscriptionPaymentItem,
   type UserProfile,
 } from '@docat/shared';
 import {
+  ArrowLeftRight,
+  BarChart3,
   Bell,
   CalendarClock,
   CreditCard,
+  Download,
   ExternalLink,
   FileText,
   History,
@@ -24,9 +30,10 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api, ApiClientError } from '../lib/api';
 
 interface SubscriptionsViewProps {
@@ -35,6 +42,7 @@ interface SubscriptionsViewProps {
   channels: ChannelSummary[];
   onOpenDoc: (docId: string) => void;
   onOpenChannelSettings?: () => void;
+  onUserUpdated?: (user: UserProfile) => void;
 }
 
 const CATEGORIES = ['云服务', 'AI 服务', '流媒体', '效率工具', '域名/主机', '会员/购物', '通信/网络', '生活/其他'];
@@ -95,6 +103,7 @@ export function SubscriptionsView({
   channels,
   onOpenDoc,
   onOpenChannelSettings,
+  onUserUpdated,
 }: SubscriptionsViewProps) {
   const [displayCurrency, setDisplayCurrency] = useState('CNY');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'paused' | 'cancelled'>('all');
@@ -104,12 +113,22 @@ export function SubscriptionsView({
 
   const [items, setItems] = useState<SubscriptionItem[]>([]);
   const [analytics, setAnalytics] = useState<SubscriptionAnalytics | null>(null);
+  const [payments, setPayments] = useState<SubscriptionPaymentItem[]>([]);
+  const [monthlyTrend, setMonthlyTrend] = useState<SubscriptionMonthlySpend[]>([]);
+  const [showPaymentsPanel, setShowPaymentsPanel] = useState(false);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+
+  // FX Rates Modal State
+  const [fxModalOpen, setFxModalOpen] = useState(false);
+  const [fxDraft, setFxDraft] = useState<Record<string, string>>({});
+  const [fxBusy, setFxBusy] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   // Modal State
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingStartDate, setEditingStartDate] = useState<number | null>(null);
   const [name, setName] = useState('');
   const [icon, setIcon] = useState('💳');
   const [price, setPrice] = useState('19.90');
@@ -140,13 +159,18 @@ export function SubscriptionsView({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.getSubscriptions({
-        status: statusFilter,
-        category: categoryFilter,
-        currency: displayCurrency,
-      });
+      const [res, payRes] = await Promise.all([
+        api.getSubscriptions({
+          status: statusFilter,
+          category: categoryFilter,
+          currency: displayCurrency,
+        }),
+        api.getSubscriptionPayments({ currency: displayCurrency, limit: 20 }),
+      ]);
       setItems(res.items);
       setAnalytics(res.analytics);
+      setPayments(payRes.items);
+      setMonthlyTrend(payRes.monthlyTrend);
     } finally {
       setLoading(false);
     }
@@ -185,6 +209,7 @@ export function SubscriptionsView({
 
   function openCreateModal() {
     setEditingId(null);
+    setEditingStartDate(null);
     setName('');
     setIcon('💳');
     setPrice('20');
@@ -208,6 +233,7 @@ export function SubscriptionsView({
 
   function openEditModal(sub: SubscriptionItem) {
     setEditingId(sub.id);
+    setEditingStartDate(sub.startDate);
     setName(sub.name);
     setIcon(sub.icon || '💳');
     setPrice(String(sub.price));
@@ -258,7 +284,7 @@ export function SubscriptionsView({
         currency,
         billingCycle,
         billingInterval: Math.max(1, billingInterval),
-        startDate: nextMs,
+        startDate: editingId && editingStartDate ? editingStartDate : nextMs,
         nextBillingAt: nextMs,
         autoRenew,
         category: category.trim() || '未分类',
@@ -339,6 +365,93 @@ export function SubscriptionsView({
     await load();
   }
 
+  function openFxModal() {
+    const merged: Record<string, string> = {};
+    for (const cur of SUPPORTED_CURRENCIES) {
+      const val = user.fxRates?.[cur] ?? DEFAULT_FX_RATES_TO_USD[cur] ?? 1;
+      merged[cur] = String(val);
+    }
+    setFxDraft(merged);
+    setFxModalOpen(true);
+  }
+
+  async function handleSyncFxRates() {
+    setFxBusy(true);
+    try {
+      const res = await api.syncSubscriptionFxRates();
+      const nextDraft: Record<string, string> = {};
+      for (const cur of SUPPORTED_CURRENCIES) {
+        nextDraft[cur] = String(res.rates[cur] ?? DEFAULT_FX_RATES_TO_USD[cur] ?? 1);
+      }
+      setFxDraft(nextDraft);
+      const updatedUser = await api.me();
+      onUserUpdated?.(updatedUser);
+      showToast('已同步最新实时参考汇率并更新统计');
+      await load();
+    } catch (err) {
+      showToast(err instanceof ApiClientError ? err.message : '同步实时汇率失败');
+    } finally {
+      setFxBusy(false);
+    }
+  }
+
+  async function handleSaveFxRates(e: FormEvent) {
+    e.preventDefault();
+    setFxBusy(true);
+    try {
+      const numeric: Record<string, number> = { USD: 1 };
+      for (const cur of SUPPORTED_CURRENCIES) {
+        const parsed = Number.parseFloat(fxDraft[cur] ?? '');
+        if (Number.isFinite(parsed) && parsed > 0) {
+          numeric[cur] = parsed;
+        }
+      }
+      const updated = await api.updateMe({ fxRates: numeric });
+      onUserUpdated?.(updated);
+      setFxModalOpen(false);
+      showToast('自定义汇率已保存');
+      await load();
+    } catch (err) {
+      showToast(err instanceof ApiClientError ? err.message : '保存汇率失败');
+    } finally {
+      setFxBusy(false);
+    }
+  }
+
+  async function handleResetFxRates() {
+    setFxBusy(true);
+    try {
+      const updated = await api.updateMe({ fxRates: null });
+      onUserUpdated?.(updated);
+      setFxModalOpen(false);
+      showToast('已恢复内置默认汇率');
+      await load();
+    } finally {
+      setFxBusy(false);
+    }
+  }
+
+  async function handleImportJsonFile(file: File | undefined) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
+          ? (parsed as { items: unknown[] }).items
+          : null;
+      if (!list || list.length === 0) {
+        throw new Error('JSON 文件中未找到订阅数组（支持导出 JSON 格式）');
+      }
+      const res = await api.importSubscriptions(list as Array<Record<string, unknown>>);
+      showToast(`已成功导入 ${res.importedCount} 条订阅记录`);
+      await load();
+    } catch (err) {
+      showToast(err instanceof ApiClientError || err instanceof Error ? err.message : '导入失败');
+    }
+  }
+
   const allCategories = useMemo(() => {
     const set = new Set<string>(CATEGORIES);
     for (const c of analytics?.byCategory ?? []) set.add(c.category);
@@ -359,7 +472,7 @@ export function SubscriptionsView({
               追踪所有周期性会员/云服务开销，续费前自动通过你配置的 10 大推送渠道提醒
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={displayCurrency}
               onChange={(e) => setDisplayCurrency(e.target.value)}
@@ -372,6 +485,53 @@ export function SubscriptionsView({
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={openFxModal}
+              title="配置自定义汇率或同步实时汇率"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-indigo-500" />
+              汇率
+            </button>
+            <a
+              href={api.exportSubscriptionsUrl('csv')}
+              download
+              title="导出全部订阅为 CSV 表格"
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              <Download className="w-3.5 h-3.5" />
+              CSV
+            </a>
+            <a
+              href={api.exportSubscriptionsUrl('json')}
+              download
+              title="导出全部订阅为 JSON 备份"
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              <Download className="w-3.5 h-3.5" />
+              JSON
+            </a>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              title="从 JSON 文件批量导入订阅"
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-medium hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              导入
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                void handleImportJsonFile(f);
+              }}
+            />
             <button
               type="button"
               onClick={openCreateModal}
@@ -473,6 +633,84 @@ export function SubscriptionsView({
                 </div>
               </div>
             )}
+
+            {/* Historical Payment Ledger & 6-Month Spending Trend */}
+            <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-neutral-600 dark:text-neutral-300 flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-emerald-500" />
+                  历史实付账单与近 6 月支出趋势 ({displayCurrency})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowPaymentsPanel((s) => !s)}
+                  className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  {showPaymentsPanel ? '收起明细' : `查看明细 (${payments.length})`}
+                </button>
+              </div>
+              {monthlyTrend.length > 0 && (
+                <div className="grid grid-cols-6 gap-2 items-end h-24 pt-2">
+                  {(() => {
+                    const maxVal = Math.max(...monthlyTrend.map((m) => m.totalConverted), 1);
+                    return monthlyTrend.map((m) => {
+                      const pct = m.totalConverted > 0 ? Math.max(10, (m.totalConverted / maxVal) * 100) : 4;
+                      return (
+                        <div key={m.month} className="flex flex-col items-center gap-1 h-full justify-end">
+                          <span className="text-[10px] text-neutral-500 truncate max-w-full">
+                            {m.totalConverted > 0 ? formatMoney(m.totalConverted, displayCurrency) : '—'}
+                          </span>
+                          <div className="w-full max-w-[36px] bg-neutral-100 dark:bg-neutral-800 rounded-t-md h-12 flex items-end overflow-hidden">
+                            <div
+                              style={{ height: `${pct}%` }}
+                              className={`w-full rounded-t-md ${
+                                m.totalConverted > 0 ? 'bg-emerald-500' : 'bg-neutral-200 dark:bg-neutral-700'
+                              }`}
+                            />
+                          </div>
+                          <span className="text-[10px] text-neutral-400 font-mono">{m.month.slice(5)}月</span>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+              {showPaymentsPanel && (
+                <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800 space-y-1.5">
+                  {payments.length === 0 ? (
+                    <div className="text-xs text-neutral-400 text-center py-3">
+                      暂无实付历史记录（点击订阅卡片上的 ↻ 推进续费或到期自动续费后会自动入账）
+                    </div>
+                  ) : (
+                    payments.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg bg-neutral-50 dark:bg-neutral-950/60"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span>{p.subscriptionIcon || '💳'}</span>
+                          <span className="font-medium truncate">{p.subscriptionName}</span>
+                          {p.note && <span className="text-neutral-400">· {p.note}</span>}
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="font-semibold">
+                            {formatMoney(p.amount, p.currency)}
+                            {p.currency !== displayCurrency && (
+                              <span className="text-neutral-400 font-normal ml-1">
+                                (≈ {formatMoney(p.amountConverted, displayCurrency)})
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-neutral-400">
+                            {new Date(p.paidAt).toLocaleDateString('zh-CN')}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -1120,6 +1358,87 @@ export function SubscriptionsView({
                 >
                   {submitting ? '保存中...' : '保存订阅'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Custom FX Rates Modal */}
+      {fxModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+              <span className="font-semibold text-sm flex items-center gap-2">
+                <ArrowLeftRight className="w-4 h-4 text-indigo-500" />
+                自定义汇率配置（以 1 USD 为基准）
+              </span>
+              <button
+                type="button"
+                onClick={() => setFxModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveFxRates} className="p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-neutral-500">可点击一键同步实时参考汇率，或手动微调</span>
+                <button
+                  type="button"
+                  disabled={fxBusy}
+                  onClick={() => void handleSyncFxRates()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium hover:bg-indigo-100 dark:hover:bg-indigo-950 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${fxBusy ? 'animate-spin' : ''}`} />
+                  同步实时汇率
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 max-h-64 overflow-y-auto pr-1">
+                {SUPPORTED_CURRENCIES.map((cur) => (
+                  <div key={cur}>
+                    <label className="block text-[11px] font-medium text-neutral-500 mb-1">
+                      1 USD = ? {cur} ({CURRENCY_SYMBOLS[cur] ?? cur})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.0001"
+                      min="0.0001"
+                      disabled={cur === 'USD'}
+                      value={fxDraft[cur] ?? ''}
+                      onChange={(e) => setFxDraft((prev) => ({ ...prev, [cur]: e.target.value }))}
+                      className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-transparent px-2.5 py-1.5 text-xs font-mono disabled:opacity-60"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-neutral-100 dark:border-neutral-800">
+                <button
+                  type="button"
+                  disabled={fxBusy}
+                  onClick={() => void handleResetFxRates()}
+                  className="text-xs text-neutral-500 hover:text-red-600 cursor-pointer"
+                >
+                  恢复默认汇率
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFxModalOpen(false)}
+                    className="px-3 py-1.5 rounded-lg text-xs border border-neutral-200 dark:border-neutral-700 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={fxBusy}
+                    className="px-4 py-1.5 rounded-lg text-xs font-medium bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 disabled:opacity-50 cursor-pointer"
+                  >
+                    保存汇率
+                  </button>
+                </div>
               </div>
             </form>
           </div>

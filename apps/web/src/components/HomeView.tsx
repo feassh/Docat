@@ -40,6 +40,7 @@ interface HomeViewProps {
   onSelectTag: (tag: string) => void;
   onNavigateTab: (tab: Exclude<ActiveTab, 'doc'>) => void;
   onOpenChannelSettings: () => void;
+  onOpenPublishedSettings?: () => void;
 }
 
 interface AiPreviewAction {
@@ -87,6 +88,7 @@ export function HomeView({
   onSelectTag,
   onNavigateTab,
   onOpenChannelSettings,
+  onOpenPublishedSettings,
 }: HomeViewProps) {
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
@@ -138,13 +140,15 @@ export function HomeView({
     return trail.length > 0 ? trail.join(' / ') : null;
   }
 
+  const activeTree = useMemo(() => tree.filter((d) => !d.isArchived), [tree]);
   const recentDocs = useMemo(
-    () => [...tree].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6),
-    [tree],
+    () => [...activeTree].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6),
+    [activeTree],
   );
-  const favorites = useMemo(() => tree.filter((d) => d.isFavorite), [tree]);
+  const favorites = useMemo(() => activeTree.filter((d) => d.isFavorite), [activeTree]);
   const publishedCount = useMemo(() => tree.filter((d) => d.isPublished).length, [tree]);
   const enabledChannelsCount = useMemo(() => channels.filter((c) => c.isEnabled).length, [channels]);
+  const errorChannelsCount = useMemo(() => channels.filter((c) => Boolean(c.lastError)).length, [channels]);
 
   const upcomingReminders = useMemo(
     () =>
@@ -209,8 +213,12 @@ export function HomeView({
   }
 
   async function handleQuickCompleteReminder(id: string) {
-    await api.completeReminder(id);
-    setReminders((prev) => prev.filter((r) => r.id !== id));
+    const updated = await api.completeReminder(id);
+    setReminders((prev) =>
+      updated.status === 'completed'
+        ? prev.filter((r) => r.id !== id)
+        : prev.map((r) => (r.id === id ? updated : r)),
+    );
   }
 
   return (
@@ -343,20 +351,33 @@ export function HomeView({
 
         {/* Workspace KPI Overview Cards */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <button
-            type="button"
-            onClick={() => (recentDocs[0] ? onOpenDoc(recentDocs[0].id) : onCreateDoc())}
-            className="text-left rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 hover:border-neutral-300 dark:hover:border-neutral-700 transition cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-xs text-neutral-500">
-              <span>知识库文档</span>
-              <FileText className="w-4 h-4 text-neutral-400" />
+          <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 hover:border-neutral-300 dark:hover:border-neutral-700 transition">
+            <button
+              type="button"
+              onClick={() => (recentDocs[0] ? onOpenDoc(recentDocs[0].id) : onCreateDoc())}
+              className="w-full text-left cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-xs text-neutral-500">
+                <span>知识库文档</span>
+                <FileText className="w-4 h-4 text-neutral-400" />
+              </div>
+              <div className="text-2xl font-bold tracking-tight mt-1.5">{activeTree.length}</div>
+            </button>
+            <div className="text-[11px] text-neutral-400 mt-1 flex items-center gap-1.5 truncate">
+              {onOpenPublishedSettings ? (
+                <button
+                  type="button"
+                  onClick={onOpenPublishedSettings}
+                  className="text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  已发布 {publishedCount} 篇
+                </button>
+              ) : (
+                <span>已发布 {publishedCount} 篇</span>
+              )}
+              <span>· 收藏 {favorites.length} 篇</span>
             </div>
-            <div className="text-2xl font-bold tracking-tight mt-1.5">{tree.length}</div>
-            <div className="text-[11px] text-neutral-400 mt-1 truncate">
-              已发布 {publishedCount} 篇 · 收藏 {favorites.length} 篇
-            </div>
-          </button>
+          </div>
 
           <button
             type="button"
@@ -417,11 +438,15 @@ export function HomeView({
               <span className="text-sm font-normal text-neutral-400 ml-1">/ {channels.length}</span>
             </div>
             <div className="text-[11px] text-neutral-400 mt-1 truncate">
-              {channels.length === 0
-                ? '点击前往设置配置渠道'
-                : user.quietHours?.enabled
-                  ? `免打扰 ${user.quietHours.start}–${user.quietHours.end}`
-                  : '免打扰未开启'}
+              {errorChannelsCount > 0 ? (
+                <span className="text-red-500 font-medium">{errorChannelsCount} 个渠道投递异常</span>
+              ) : channels.length === 0 ? (
+                '点击前往设置配置渠道'
+              ) : user.quietHours?.enabled ? (
+                `免打扰 ${user.quietHours.start}–${user.quietHours.end}`
+              ) : (
+                '免打扰未开启'
+              )}
             </div>
           </button>
         </section>

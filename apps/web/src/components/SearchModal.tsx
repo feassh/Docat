@@ -1,6 +1,6 @@
-import type { TagSummary } from '@docat/shared';
-import { Search, Tag, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { CURRENCY_SYMBOLS, type TagSummary } from '@docat/shared';
+import { Bell, CreditCard, FileText, Search, Tag, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 
 interface SearchModalProps {
@@ -9,7 +9,42 @@ interface SearchModalProps {
   tags: TagSummary[];
   onClose: () => void;
   onSelectDoc: (docId: string) => void;
+  onNavigateTab?: (tab: 'reminders' | 'subscriptions') => void;
 }
+
+interface DocResult {
+  id: string;
+  title: string;
+  icon: string | null;
+  excerpt: string | null;
+  tags: string[];
+  updatedAt: number;
+}
+
+interface ReminderResult {
+  id: string;
+  title: string;
+  description: string | null;
+  status: string;
+  nextTriggerAt: number | null;
+  documentId: string | null;
+}
+
+interface SubscriptionResult {
+  id: string;
+  name: string;
+  icon: string | null;
+  price: number;
+  currency: string;
+  category: string;
+  status: string;
+  nextBillingAt: number;
+}
+
+type FlatItem =
+  | { kind: 'doc'; data: DocResult }
+  | { kind: 'reminder'; data: ReminderResult }
+  | { kind: 'subscription'; data: SubscriptionResult };
 
 export function SearchModal({
   initialQuery = '',
@@ -17,32 +52,33 @@ export function SearchModal({
   tags,
   onClose,
   onSelectDoc,
+  onNavigateTab,
 }: SearchModalProps) {
   const [query, setQuery] = useState(initialQuery);
   const [selectedTag, setSelectedTag] = useState(initialTag);
-  const [results, setResults] = useState<
-    Array<{
-      id: string;
-      title: string;
-      icon: string | null;
-      excerpt: string | null;
-      tags: string[];
-      updatedAt: number;
-    }>
-  >([]);
+  const [docs, setDocs] = useState<DocResult[]>([]);
+  const [reminders, setReminders] = useState<ReminderResult[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionResult[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed && !selectedTag) {
-      setResults([]);
+      setDocs([]);
+      setReminders([]);
+      setSubscriptions([]);
+      setActiveIndex(0);
       return;
     }
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
         const res = await api.searchDocuments(trimmed, selectedTag || undefined);
-        setResults(res.items);
+        setDocs(res.items ?? []);
+        setReminders(res.reminders ?? []);
+        setSubscriptions(res.subscriptions ?? []);
+        setActiveIndex(0);
       } finally {
         setLoading(false);
       }
@@ -50,9 +86,50 @@ export function SearchModal({
     return () => clearTimeout(timer);
   }, [query, selectedTag]);
 
+  const flatItems = useMemo<FlatItem[]>(() => {
+    const out: FlatItem[] = [];
+    for (const d of docs) out.push({ kind: 'doc', data: d });
+    for (const r of reminders) out.push({ kind: 'reminder', data: r });
+    for (const s of subscriptions) out.push({ kind: 'subscription', data: s });
+    return out;
+  }, [docs, reminders, subscriptions]);
+
+  function activateItem(item: FlatItem) {
+    if (item.kind === 'doc') {
+      onSelectDoc(item.data.id);
+    } else if (item.kind === 'reminder') {
+      onNavigateTab?.('reminders');
+    } else {
+      onNavigateTab?.('subscriptions');
+    }
+    onClose();
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    if (flatItems.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => (i + 1) % flatItems.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => (i - 1 + flatItems.length) % flatItems.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = flatItems[Math.min(activeIndex, flatItems.length - 1)];
+      if (target) activateItem(target);
+    }
+  }
+
+  let cursorIndex = 0;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-black/40 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh] bg-black/40 backdrop-blur-xs p-4"
       onClick={onClose}
     >
       <div
@@ -65,10 +142,15 @@ export function SearchModal({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索文档标题与 Markdown 内容（D1 FTS5）..."
+            onKeyDown={handleKeyDown}
+            placeholder="全局搜索文档、日程提醒、订阅记录（↑↓ 选择，Enter 打开）..."
             className="flex-1 bg-transparent text-sm focus:outline-none"
           />
-          <button type="button" onClick={onClose} className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer">
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -97,47 +179,146 @@ export function SearchModal({
           </div>
         )}
 
-        <div className="max-h-96 overflow-y-auto p-2">
+        <div className="max-h-[26rem] overflow-y-auto p-2 space-y-2">
           {!query.trim() && !selectedTag ? (
             <div className="py-10 text-center text-xs text-neutral-400">
-              输入关键词或点选上方标签开始检索
+              输入关键词跨模块检索文档、日程提醒与订阅，或点选上方标签筛选
             </div>
           ) : loading ? (
             <div className="py-10 text-center text-xs text-neutral-400">搜索中...</div>
-          ) : results.length === 0 ? (
-            <div className="py-10 text-center text-xs text-neutral-400">未找到匹配的文档</div>
+          ) : flatItems.length === 0 ? (
+            <div className="py-10 text-center text-xs text-neutral-400">未找到匹配内容</div>
           ) : (
-            results.map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => {
-                  onSelectDoc(r.id);
-                  onClose();
-                }}
-                className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition cursor-pointer"
-              >
-                <div className="font-medium text-sm flex items-center gap-2">
-                  <span>{r.icon || '📄'}</span>
-                  <span>{r.title}</span>
-                  {r.tags.length > 0 && (
-                    <span className="ml-auto flex gap-1">
-                      {r.tags.slice(0, 3).map((tag) => (
-                        <span
-                          key={tag}
-                          className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-200/70 dark:bg-neutral-800 text-neutral-500"
-                        >
-                          #{tag}
-                        </span>
-                      ))}
-                    </span>
-                  )}
+            <>
+              {/* Documents Section */}
+              {docs.length > 0 && (
+                <div>
+                  <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <FileText className="w-3 h-3" />
+                    知识库文档 ({docs.length})
+                  </div>
+                  {docs.map((r) => {
+                    const idx = cursorIndex++;
+                    const highlighted = idx === activeIndex;
+                    return (
+                      <button
+                        key={`doc-${r.id}`}
+                        type="button"
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onClick={() => activateItem({ kind: 'doc', data: r })}
+                        className={`w-full text-left px-3 py-2.5 rounded-xl transition cursor-pointer ${
+                          highlighted
+                            ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-100'
+                            : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        <div className="font-medium text-sm flex items-center gap-2">
+                          <span>{r.icon || '📄'}</span>
+                          <span className="truncate">{r.title}</span>
+                          {r.tags.length > 0 && (
+                            <span className="ml-auto flex gap-1 shrink-0">
+                              {r.tags.slice(0, 3).map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-200/70 dark:bg-neutral-800 text-neutral-500"
+                                >
+                                  #{tag}
+                                </span>
+                              ))}
+                            </span>
+                          )}
+                        </div>
+                        {r.excerpt && (
+                          <p className="text-xs text-neutral-500 mt-1 line-clamp-2">{r.excerpt}</p>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
-                {r.excerpt && (
-                  <p className="text-xs text-neutral-500 mt-1 line-clamp-2">{r.excerpt}</p>
-                )}
-              </button>
-            ))
+              )}
+
+              {/* Reminders Section */}
+              {reminders.length > 0 && (
+                <div>
+                  <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <Bell className="w-3 h-3 text-indigo-500" />
+                    日程提醒 ({reminders.length})
+                  </div>
+                  {reminders.map((rem) => {
+                    const idx = cursorIndex++;
+                    const highlighted = idx === activeIndex;
+                    return (
+                      <button
+                        key={`rem-${rem.id}`}
+                        type="button"
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onClick={() => activateItem({ kind: 'reminder', data: rem })}
+                        className={`w-full text-left px-3 py-2 rounded-xl transition cursor-pointer ${
+                          highlighted
+                            ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-100'
+                            : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span className="font-medium truncate">🔔 {rem.title}</span>
+                          <span className="text-[11px] text-neutral-400 shrink-0">
+                            {rem.nextTriggerAt
+                              ? new Date(rem.nextTriggerAt).toLocaleString('zh-CN', {
+                                  month: 'numeric',
+                                  day: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : rem.status}
+                          </span>
+                        </div>
+                        {rem.description && (
+                          <p className="text-xs text-neutral-500 mt-0.5 line-clamp-1">{rem.description}</p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Subscriptions Section */}
+              {subscriptions.length > 0 && (
+                <div>
+                  <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <CreditCard className="w-3 h-3 text-emerald-500" />
+                    订阅记录 ({subscriptions.length})
+                  </div>
+                  {subscriptions.map((sub) => {
+                    const idx = cursorIndex++;
+                    const highlighted = idx === activeIndex;
+                    const sym = CURRENCY_SYMBOLS[sub.currency] ?? `${sub.currency} `;
+                    return (
+                      <button
+                        key={`sub-${sub.id}`}
+                        type="button"
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onClick={() => activateItem({ kind: 'subscription', data: sub })}
+                        className={`w-full text-left px-3 py-2 rounded-xl transition cursor-pointer ${
+                          highlighted
+                            ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-100'
+                            : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span className="font-medium truncate">
+                            {sub.icon || '💳'} {sub.name}
+                          </span>
+                          <span className="text-xs text-neutral-500 shrink-0">
+                            {sym}
+                            {sub.price.toFixed(2)} · {sub.category}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

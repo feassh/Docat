@@ -32,6 +32,11 @@ export interface CompileMarkdownOptions {
    * Example: `/p-assets/${publishId}` for public pages, or `/api/v1/assets` for private editor.
    */
   assetUrlPrefix?: string;
+  /**
+   * Whether to emit lightweight syntax-highlight `<span>` tokens inside fenced code blocks.
+   * Defaults to `true` (ideal for public SSR). Set `false` when hydrating TipTap rich editors.
+   */
+  highlightCode?: boolean;
 }
 
 const ASSET_URI_REGEX = /(?:docat-asset:\/\/|\/api\/v1\/assets\/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
@@ -81,18 +86,76 @@ export function estimateReadingTimeMinutes(plainText: string): number {
   return Math.max(1, Math.ceil(minutes));
 }
 
+const CODE_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'delete',
+  'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'fn', 'for', 'from', 'func',
+  'function', 'go', 'if', 'impl', 'import', 'in', 'interface', 'let', 'match', 'mut', 'new',
+  'null', 'package', 'private', 'pub', 'public', 'raise', 'readonly', 'return', 'static',
+  'struct', 'super', 'switch', 'this', 'throw', 'true', 'try', 'type', 'typeof', 'undefined',
+  'use', 'var', 'void', 'while', 'yield', 'def', 'elif', 'except', 'lambda', 'None', 'True',
+  'False', 'pass', 'with', 'as', 'select', 'where', 'insert', 'into', 'values', 'update', 'set',
+  'create', 'table', 'index', 'alter', 'drop', 'join', 'inner', 'left', 'on', 'order', 'by',
+  'group', 'limit', 'not', 'and', 'or', 'is', 'primary', 'key', 'references',
+]);
+
+type HighlightSpanNode = { type: 'text'; value: string } | Element;
+
+function tokenizeCodeLine(code: string): HighlightSpanNode[] {
+  const nodes: HighlightSpanNode[] = [];
+  const tokenRe =
+    /(\/\/[^\n]*|#[^\n]*|--[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(code)) !== null) {
+    if (m.index > lastIdx) {
+      nodes.push({ type: 'text', value: code.slice(lastIdx, m.index) });
+    }
+    const raw = m[0];
+    let cls: string | null = null;
+    if (raw.startsWith('//') || raw.startsWith('#') || raw.startsWith('--') || raw.startsWith('/*')) {
+      cls = 'hl-cm';
+    } else if (raw.startsWith('"') || raw.startsWith("'") || raw.startsWith('`')) {
+      cls = 'hl-str';
+    } else if (/^\d/.test(raw)) {
+      cls = 'hl-num';
+    } else if (CODE_KEYWORDS.has(raw) || CODE_KEYWORDS.has(raw.toLowerCase())) {
+      cls = 'hl-kw';
+    }
+
+    if (cls) {
+      nodes.push({
+        type: 'element',
+        tagName: 'span',
+        properties: { className: [cls] },
+        children: [{ type: 'text', value: raw }],
+      });
+    } else {
+      nodes.push({ type: 'text', value: raw });
+    }
+    lastIdx = m.index + raw.length;
+  }
+
+  if (lastIdx < code.length) {
+    nodes.push({ type: 'text', value: code.slice(lastIdx) });
+  }
+  return nodes;
+}
+
 const SANITIZE_SCHEMA: Parameters<typeof rehypeSanitize>[0] = {
   ...defaultSchema,
   protocols: {
     ...defaultSchema.protocols,
     src: ['http', 'https', 'docat-asset'],
-    href: ['http', 'https', 'mailto'],
+    href: ['http', 'https', 'mailto', 'docat-asset'],
   },
   attributes: {
     ...defaultSchema.attributes,
     '*': [...(defaultSchema.attributes?.['*'] ?? []), 'className', 'id'],
     input: ['type', 'checked', 'disabled'],
     code: ['className'],
+    span: ['className'],
+    pre: ['className', 'data-lang'],
     a: ['href', 'title', 'target', 'rel'],
     img: ['src', 'alt', 'title', 'loading'],
     blockquote: ['className', 'data-callout'],
@@ -174,6 +237,27 @@ export function compileMarkdown(
           ...node.properties,
           loading: 'lazy',
         };
+      }
+
+      // 5. Lightweight zero-dep syntax highlighting for fenced code blocks
+      if (options.highlightCode !== false && node.tagName === 'pre') {
+        const firstChild = node.children.find(
+          (c): c is Element => c.type === 'element' && c.tagName === 'code',
+        );
+        if (firstChild) {
+          const classes = Array.isArray(firstChild.properties?.className)
+            ? firstChild.properties.className.map(String)
+            : [];
+          const langClass = classes.find((cls) => cls.startsWith('language-'));
+          const lang = langClass ? langClass.slice('language-'.length).toLowerCase() : '';
+          if (lang) {
+            node.properties = { ...node.properties, 'data-lang': lang };
+          }
+          const rawCode = hastToString(firstChild);
+          if (rawCode.length > 0 && rawCode.length <= 24_000) {
+            firstChild.children = tokenizeCodeLine(rawCode);
+          }
+        }
       }
     });
   };

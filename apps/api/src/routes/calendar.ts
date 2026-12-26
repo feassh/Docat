@@ -1,7 +1,30 @@
-import { createDb, reminders, users } from '@docat/db';
+import { createDb, reminders, subscriptions, users } from '@docat/db';
+import { CURRENCY_SYMBOLS, getLocalParts } from '@docat/shared';
 import { and, asc, eq, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AppEnv } from '../env.js';
+
+function formatIcsDateOnly(ms: number, timezone: string): { start: string; end: string } {
+  const parts = getLocalParts(ms, timezone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const start = `${parts.year}${pad(parts.month)}${pad(parts.day)}`;
+  const nextDay = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+  const end = `${nextDay.getUTCFullYear()}${pad(nextDay.getUTCMonth() + 1)}${pad(nextDay.getUTCDate())}`;
+  return { start, end };
+}
+
+function billingCycleToIcsFreq(cycle: string): string {
+  switch (cycle) {
+    case 'daily':
+      return 'DAILY';
+    case 'weekly':
+      return 'WEEKLY';
+    case 'yearly':
+      return 'YEARLY';
+    default:
+      return 'MONTHLY';
+  }
+}
 
 function escapeIcsText(input: string): string {
   return input
@@ -58,11 +81,28 @@ calendarRoutes.get('/:tokenFile', async (c) => {
     return c.text('Not Found', 404);
   }
 
-  const rows = await db
-    .select()
-    .from(reminders)
-    .where(and(eq(reminders.userId, user.id), isNull(reminders.deletedAt)))
-    .orderBy(asc(reminders.startAt));
+  const includeSubs = c.req.query('includeSubscriptions') !== '0';
+
+  const [rows, subRows] = await Promise.all([
+    db
+      .select()
+      .from(reminders)
+      .where(and(eq(reminders.userId, user.id), isNull(reminders.deletedAt)))
+      .orderBy(asc(reminders.startAt)),
+    includeSubs
+      ? db
+          .select()
+          .from(subscriptions)
+          .where(
+            and(
+              eq(subscriptions.userId, user.id),
+              eq(subscriptions.status, 'active'),
+              isNull(subscriptions.deletedAt),
+            ),
+          )
+          .orderBy(asc(subscriptions.nextBillingAt))
+      : Promise.resolve([]),
+  ]);
 
   const appBase = (c.env.APP_BASE_URL || 'https://docat.app').replace(/\/$/, '');
   const nowStamp = formatUtcIcsDate(Date.now());
@@ -113,6 +153,48 @@ calendarRoutes.get('/:tokenFile', async (c) => {
       lines.push('END:VALARM');
     }
 
+    lines.push('END:VEVENT');
+  }
+
+  for (const sub of subRows) {
+    const price = (sub.priceCents / 100).toFixed(2);
+    const sym = CURRENCY_SYMBOLS[sub.currency] ?? `${sub.currency} `;
+    const { start, end } = formatIcsDateOnly(sub.nextBillingAt, sub.timezone || user.timezone);
+    const summary = `${sub.icon || '💳'} 订阅续费：${sub.name} (${sym}${price})`;
+    const descParts = [
+      `分类：${sub.category}`,
+      `金额：${sym}${price} ${sub.currency}`,
+      sub.paymentMethod ? `支付方式：${sub.paymentMethod}` : '',
+      sub.autoRenew ? '自动续费：已开启' : '自动续费：需手动续费',
+      sub.notes ? `备注：${sub.notes}` : '',
+    ].filter(Boolean);
+
+    lines.push('BEGIN:VEVENT');
+    lines.push(`UID:sub-${sub.id}@docat.app`);
+    lines.push(`DTSTAMP:${nowStamp}`);
+    lines.push(`DTSTART;VALUE=DATE:${start}`);
+    lines.push(`DTEND;VALUE=DATE:${end}`);
+    lines.push(`SUMMARY:${escapeIcsText(summary)}`);
+    lines.push(`DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`);
+    if (sub.autoRenew) {
+      lines.push(
+        `RRULE:FREQ=${billingCycleToIcsFreq(sub.billingCycle)};INTERVAL=${Math.max(1, sub.billingInterval)}`,
+      );
+    }
+    if (sub.url) {
+      lines.push(`URL:${sub.url}`);
+    } else if (sub.documentId) {
+      lines.push(`URL:${appBase}/docs/${sub.documentId}`);
+    }
+    lines.push('STATUS:CONFIRMED');
+    lines.push(`LAST-MODIFIED:${formatUtcIcsDate(sub.updatedAt)}`);
+    if (sub.notifyEnabled && sub.notifyDaysBefore > 0) {
+      lines.push('BEGIN:VALARM');
+      lines.push('ACTION:DISPLAY');
+      lines.push(`DESCRIPTION:${escapeIcsText(summary)}`);
+      lines.push(`TRIGGER:-P${sub.notifyDaysBefore}D`);
+      lines.push('END:VALARM');
+    }
     lines.push('END:VEVENT');
   }
 

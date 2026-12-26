@@ -20,6 +20,7 @@ export const users = sqliteTable('users', {
   timezone: text('timezone').notNull().default('Asia/Shanghai'),
   quietHoursJson: text('quiet_hours_json'),
   autoRevisionEnabled: integer('auto_revision_enabled').notNull().default(0),
+  fxRatesJson: text('fx_rates_json'),
   calendarFeedToken: text('calendar_feed_token').unique(),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
@@ -273,6 +274,8 @@ export const publishedDocuments = sqliteTable(
     snapshotTocJson: text('snapshot_toc_json'),
     snapshotR2Key: text('snapshot_r2_key'),
     readingTimeMinutes: integer('reading_time_minutes').notNull().default(1),
+    viewCount: integer('view_count').notNull().default(0),
+    lastViewedAt: integer('last_viewed_at'),
     expiresAt: integer('expires_at'),
     publishedAt: integer('published_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
@@ -467,4 +470,29 @@ export const subscriptionDeliveries = sqliteTable(
     updatedAt: integer('updated_at').notNull(),
   },
   (table) => [index('idx_sub_deliveries_sub').on(table.subscriptionId, table.createdAt)],
+);
+
+export const subscriptionPayments = sqliteTable(
+  'subscription_payments',
+  {
+    id: text('id').primaryKey(),
+    subscriptionId: text('subscription_id')
+      .notNull()
+      .references(() => subscriptions.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    amountCents: integer('amount_cents').notNull(),
+    currency: text('currency').notNull().default('CNY'),
+    paidAt: integer('paid_at').notNull(),
+    note: text('note'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_sub_payments_user_paid').on(table.userId, table.paidAt),
+    index('idx_sub_payments_sub').on(table.subscriptionId, table.paidAt),
+  ],
 );

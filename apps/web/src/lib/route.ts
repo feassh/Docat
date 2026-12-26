@@ -1,5 +1,5 @@
 export type ActiveTab = 'home' | 'doc' | 'reminders' | 'subscriptions' | 'settings' | 'trash';
-export type SettingsSection = 'general' | 'channels' | 'data' | 'invites';
+export type SettingsSection = 'general' | 'channels' | 'published' | 'data' | 'invites';
 
 export interface AppRoute {
   tab: ActiveTab;
@@ -22,7 +22,13 @@ const VALID_TABS = new Set<ActiveTab>([
   'trash',
 ]);
 
-const VALID_SECTIONS = new Set<SettingsSection>(['general', 'channels', 'data', 'invites']);
+const VALID_SECTIONS = new Set<SettingsSection>([
+  'general',
+  'channels',
+  'published',
+  'data',
+  'invites',
+]);
 
 const DOC_PATH_RE = /^\/docs\/([0-9a-f-]{36})\/?$/i;
 const SETTINGS_PATH_RE = /^\/settings(?:\/([a-z]+))?\/?$/i;

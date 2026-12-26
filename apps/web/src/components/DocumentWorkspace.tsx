@@ -2,20 +2,26 @@ import type {
   BacklinkItem,
   ChannelSummary,
   DocumentDetail,
+  DocumentTreeNode,
   PublishInfo,
   ReminderItem,
 } from '@docat/shared';
 import {
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowUpRight,
   BellPlus,
   Check,
   CheckCircle2,
   Clock,
+  Copy,
   CopyPlus,
   Globe,
   History,
+  ImagePlus,
   Link2,
+  ListTree,
   Loader2,
   Menu,
   Plus,
@@ -33,8 +39,22 @@ import { MarkdownEditor } from './MarkdownEditor';
 import { PublishModal } from './PublishModal';
 import { RevisionHistoryDrawer } from './RevisionHistoryDrawer';
 
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
+
+function slugifyHeadingText(raw: string): string {
+  return (
+    raw
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, '')
+      .trim()
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-') || 'section'
+  );
+}
+
 interface DocumentWorkspaceProps {
   docId: string;
+  docs: DocumentTreeNode[];
   userTimezone: string;
   autoRevisionEnabled: boolean;
   channels: ChannelSummary[];
@@ -47,6 +67,7 @@ interface DocumentWorkspaceProps {
 
 export function DocumentWorkspace({
   docId,
+  docs,
   userTimezone,
   autoRevisionEnabled,
   channels,
@@ -59,6 +80,7 @@ export function DocumentWorkspace({
   const [doc, setDoc] = useState<DocumentDetail | null>(null);
   const [title, setTitle] = useState('');
   const [icon, setIcon] = useState<string>('📄');
+  const [coverAssetId, setCoverAssetId] = useState<string | null>(null);
   const [contentMd, setContentMd] = useState('');
   const [tags, setTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
@@ -68,6 +90,12 @@ export function DocumentWorkspace({
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [tocOpen, setTocOpen] = useState(false);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [syncingAncestor, setSyncingAncestor] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
+
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   // Backlinks & Outgoing links
   const [backlinks, setBacklinks] = useState<BacklinkItem[]>([]);
@@ -96,23 +124,69 @@ export function DocumentWorkspace({
   saveStateRef.current = saveState;
   const [resolvingConflict, setResolvingConflict] = useState(false);
 
-  // Extract headings from current Markdown for inline blockAnchor reminder selection
+  // Extract headings from current Markdown for TOC & inline blockAnchor reminder selection
   const headingAnchors = useMemo(() => {
-    const matches: Array<{ text: string; slug: string }> = [];
-    for (const line of contentMd.split('\n')) {
-      const m = /^#{1,3}\s+(.+)$/.exec(line.trim());
-      if (m && m[1]) {
-        const text = m[1].trim();
-        const slug =
-          text
-            .toLowerCase()
-            .replace(/[^\p{L}\p{N}\s-]/gu, '')
-            .replace(/\s+/g, '-') || 'section';
-        matches.push({ text, slug });
+    const matches: Array<{ text: string; slug: string; level: number }> = [];
+    const seen = new Map<string, number>();
+    let inFence = false;
+    for (const rawLine of contentMd.split('\n')) {
+      const line = rawLine.trim();
+      if (/^(?:```|~~~)/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (m && m[1] && m[2]) {
+        const level = m[1].length;
+        const text = m[2].trim();
+        const base = slugifyHeadingText(text);
+        const count = seen.get(base) ?? 0;
+        seen.set(base, count + 1);
+        const slug = count === 0 ? base : `${base}-${count}`;
+        matches.push({ text, slug, level });
       }
     }
     return matches;
   }, [contentMd]);
+
+  // Live word count & reading time
+  const docStats = useMemo(() => {
+    const plain = contentMd
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#>*`~\[\]()!_-]/g, ' ')
+      .trim();
+    const cjkChars = (plain.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length;
+    const latinWords = (plain.match(/[a-zA-Z0-9]+/g) ?? []).length;
+    const totalUnits = cjkChars + latinWords;
+    const minutes = Math.max(1, Math.ceil(totalUnits / 300));
+    return { totalUnits, minutes };
+  }, [contentMd]);
+
+  const scrollToHeadingSlug = useCallback((targetSlug: string) => {
+    const clean = targetSlug.replace(/^#/, '').trim();
+    if (!clean) return;
+    const headings = document.querySelectorAll('.docat-editor .ProseMirror h1, .docat-editor .ProseMirror h2, .docat-editor .ProseMirror h3, .docat-editor .ProseMirror h4');
+    const seen = new Map<string, number>();
+    for (const el of Array.from(headings)) {
+      const base = slugifyHeadingText(el.textContent ?? '');
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      const slug = count === 0 ? base : `${base}-${count}`;
+      if (slug === clean) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('docat-anchor-flash');
+        void (el as HTMLElement).offsetWidth;
+        el.classList.add('docat-anchor-flash');
+        try {
+          window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}#${encodeURIComponent(clean)}`);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+    }
+  }, []);
 
   const loadDoc = useCallback(async () => {
     setLoading(true);
@@ -127,6 +201,7 @@ export function DocumentWorkspace({
       setDoc(detail);
       setTitle(detail.title);
       setIcon(detail.icon || '📄');
+      setCoverAssetId(detail.coverAssetId ?? null);
       setContentMd(detail.contentMd);
       setTags(detail.tags);
       versionRef.current = detail.version;
@@ -139,6 +214,21 @@ export function DocumentWorkspace({
       setLoading(false);
     }
   }, [docId]);
+
+  // Auto-scroll to `#anchor` hash after document loads (e.g. from reminder deep link)
+  useEffect(() => {
+    if (loading || !doc) return;
+    const hash = window.location.hash;
+    if (!hash || hash.length <= 1) return;
+    let decoded = hash.slice(1);
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    const timer = setTimeout(() => scrollToHeadingSlug(decoded), 140);
+    return () => clearTimeout(timer);
+  }, [loading, doc?.id, scrollToHeadingSlug]);
 
   const flushSave = useCallback(
     async (
@@ -378,6 +468,119 @@ export function DocumentWorkspace({
     }
   }
 
+  async function handleToggleArchive() {
+    if (!doc) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    try {
+      const updated = await api.updateDocument(doc.id, {
+        ...(pending
+          ? {
+              title: pending.title.trim() || '未命名文档',
+              icon: pending.icon,
+              contentMd: pending.contentMd,
+              tags: pending.tags,
+            }
+          : {}),
+        isArchived: !doc.isArchived,
+        version: versionRef.current,
+      });
+      versionRef.current = updated.version;
+      setDoc(updated);
+      setSaveState('saved');
+      onTreeMutated();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.code === 'DOC_VERSION_CONFLICT') {
+        setSaveState('conflict');
+      }
+    }
+  }
+
+  async function handleDuplicateDoc() {
+    if (!doc || duplicating) return;
+    setDuplicating(true);
+    try {
+      if (pendingRef.current) {
+        const p = pendingRef.current;
+        pendingRef.current = null;
+        if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        await flushSave(p);
+      }
+      const copy = await api.duplicateDocument(doc.id);
+      onTreeMutated();
+      onOpenDoc(copy.id);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : '复制文档失败');
+    } finally {
+      setDuplicating(false);
+    }
+  }
+
+  async function handleCoverUpload(file: File) {
+    if (!doc) return;
+    setCoverUploading(true);
+    try {
+      const uploaded = await api.uploadAsset(file);
+      const updated = await api.updateDocument(doc.id, {
+        coverAssetId: uploaded.id,
+        version: versionRef.current,
+      });
+      versionRef.current = updated.version;
+      setCoverAssetId(updated.coverAssetId);
+      setDoc(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : '封面上传失败');
+    } finally {
+      setCoverUploading(false);
+    }
+  }
+
+  async function handleRemoveCover() {
+    if (!doc) return;
+    try {
+      const updated = await api.updateDocument(doc.id, {
+        coverAssetId: null,
+        version: versionRef.current,
+      });
+      versionRef.current = updated.version;
+      setCoverAssetId(null);
+      setDoc(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : '移除封面失败');
+    }
+  }
+
+  async function handleSyncAncestorSubtree() {
+    const anc = doc?.ancestorPublish;
+    if (!anc || syncingAncestor) return;
+    setSyncingAncestor(true);
+    try {
+      const rootDoc = await api.getDocument(anc.rootDocId);
+      if (rootDoc.publish) {
+        await api.publishDocument(anc.rootDocId, {
+          slug: rootDoc.publish.slug,
+          visibility: rootDoc.publish.visibility,
+          includeChildren: rootDoc.publish.includeChildren,
+          autoPublish: rootDoc.publish.autoPublish,
+          seoTitle: rootDoc.publish.seoTitle,
+          seoDescription: rootDoc.publish.seoDescription,
+          ogImageAssetId: rootDoc.publish.ogImageAssetId ?? undefined,
+          expiresAt: rootDoc.publish.expiresAt,
+        });
+        const refreshed = await api.getDocument(doc!.id);
+        setDoc(refreshed);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : '同步公开知识库失败');
+    } finally {
+      setSyncingAncestor(false);
+    }
+  }
+
   async function handleDelete() {
     if (!doc) return;
     if (!confirm(`确定将「${doc.title}」（及其所有子文档）移入回收站吗？`)) return;
@@ -513,6 +716,22 @@ export function DocumentWorkspace({
         </div>
 
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {headingAnchors.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setTocOpen((o) => !o)}
+              title="文档大纲目录 (TOC)"
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                tocOpen
+                  ? 'border-indigo-400 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'
+                  : 'border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <ListTree className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">大纲</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setRevisionsOpen(true)}
@@ -552,6 +771,27 @@ export function DocumentWorkspace({
 
           <button
             type="button"
+            onClick={() => void handleDuplicateDoc()}
+            disabled={duplicating}
+            title="复制文档"
+            className="hidden sm:inline-flex p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+          >
+            <Copy className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleArchive()}
+            title={doc.isArchived ? '取消归档' : '归档文档'}
+            className={`hidden sm:inline-flex p-1.5 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer ${
+              doc.isArchived ? 'text-amber-600' : 'text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
+            }`}
+          >
+            {doc.isArchived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
+          </button>
+
+          <button
+            type="button"
             onClick={handleToggleFavorite}
             title={doc.isFavorite ? '取消收藏' : '收藏'}
             className="p-1.5 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
@@ -572,9 +812,53 @@ export function DocumentWorkspace({
         </div>
       </header>
 
-      {/* Main Editor Canvas */}
+      <input
+        ref={coverInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) void handleCoverUpload(f);
+        }}
+      />
+
+      {/* Main Editor Canvas + Optional Outline Sidebar */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-4 sm:px-8 lg:px-10 py-5 sm:py-10">
+          {/* Archived Notice */}
+          {doc.isArchived && (
+            <div className="mb-4 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
+              <span>此文档已归档，默认在侧边栏「已归档」折叠区中显示。</span>
+              <button
+                type="button"
+                onClick={() => void handleToggleArchive()}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-medium hover:bg-amber-700 cursor-pointer shrink-0"
+              >
+                取消归档
+              </button>
+            </div>
+          )}
+
+          {/* Ancestor Subtree Publish Sync Banner */}
+          {doc.ancestorPublish?.isStale && (
+            <div className="mb-4 rounded-xl border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-900 dark:text-sky-200">
+              <span>
+                此文档属于公开知识库「<strong>{doc.ancestorPublish.rootTitle}</strong>」的子页面，最新修改尚未同步到公开快照。
+              </span>
+              <button
+                type="button"
+                disabled={syncingAncestor}
+                onClick={() => void handleSyncAncestorSubtree()}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-sky-600 text-white font-medium hover:bg-sky-700 disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingAncestor ? 'animate-spin' : ''}`} />
+                {syncingAncestor ? '同步中...' : '同步更新公开知识库'}
+              </button>
+            </div>
+          )}
           {/* Optimistic Lock Conflict Resolution Panel (Zero Data Loss) */}
           {saveState === 'conflict' && (
             <div className="mb-6 rounded-2xl border border-red-300 dark:border-red-900 bg-red-50/80 dark:bg-red-950/35 p-4 space-y-3">
@@ -675,9 +959,14 @@ export function DocumentWorkspace({
                           {r.title}
                         </span>
                         {r.blockAnchor && (
-                          <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-mono text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => scrollToHeadingSlug(r.blockAnchor!)}
+                            title="点击定位到该章节"
+                            className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-mono text-[10px] hover:underline cursor-pointer"
+                          >
                             #{r.blockAnchor}
-                          </span>
+                          </button>
                         )}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -706,28 +995,75 @@ export function DocumentWorkspace({
             </div>
           )}
 
-          {/* Icon + Title + Tags */}
+          {/* Cover Banner */}
+          {coverAssetId && (
+            <div className="group relative mb-5 rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 h-40 sm:h-52 bg-neutral-100 dark:bg-neutral-900">
+              <img
+                src={`${API_BASE}/api/v1/assets/${coverAssetId}`}
+                alt="文档封面"
+                className="w-full h-full object-cover"
+              />
+              <div className="absolute top-3 right-3 flex items-center gap-1.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition">
+                <button
+                  type="button"
+                  disabled={coverUploading}
+                  onClick={() => coverInputRef.current?.click()}
+                  className="px-2.5 py-1 rounded-lg bg-black/65 text-white text-xs font-medium hover:bg-black/80 cursor-pointer"
+                >
+                  {coverUploading ? '上传中...' : '更换封面'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveCover()}
+                  className="px-2.5 py-1 rounded-lg bg-black/65 text-white text-xs font-medium hover:bg-red-600 cursor-pointer"
+                >
+                  移除
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Icon + Title + Tags + Word Count */}
           <div className="relative mb-6">
-            <div className="relative inline-block">
-              <button
-                type="button"
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => setIconPickerOpen((o) => !o)}
-                className="text-4xl hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl p-1.5 -ml-1.5 transition cursor-pointer"
-                title="更换页面图标"
-              >
-                {icon}
-              </button>
-              {iconPickerOpen && (
-                <EmojiPicker
-                  currentIcon={icon}
-                  onSelect={(em) => {
-                    setIcon(em);
-                    scheduleSave({ title, icon: em, contentMd, tags });
-                  }}
-                  onClose={() => setIconPickerOpen(false)}
-                />
-              )}
+            <div className="flex items-center justify-between gap-2">
+              <div className="relative inline-block">
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => setIconPickerOpen((o) => !o)}
+                  className="text-4xl hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl p-1.5 -ml-1.5 transition cursor-pointer"
+                  title="更换页面图标"
+                >
+                  {icon}
+                </button>
+                {iconPickerOpen && (
+                  <EmojiPicker
+                    currentIcon={icon}
+                    onSelect={(em) => {
+                      setIcon(em);
+                      scheduleSave({ title, icon: em, contentMd, tags });
+                    }}
+                    onClose={() => setIconPickerOpen(false)}
+                  />
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 text-xs text-neutral-400">
+                {!coverAssetId && (
+                  <button
+                    type="button"
+                    disabled={coverUploading}
+                    onClick={() => coverInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer transition"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    {coverUploading ? '上传中...' : '添加封面'}
+                  </button>
+                )}
+                <span className="hidden sm:inline">
+                  {docStats.totalUnits} 字 · 预计 {docStats.minutes} 分钟
+                </span>
+              </div>
             </div>
 
             <input
@@ -791,6 +1127,8 @@ export function DocumentWorkspace({
             docId={doc.id}
             docTitle={title}
             value={contentMd}
+            docs={docs}
+            onOpenDoc={onOpenDoc}
             onChange={(nextMd) => {
               setContentMd(nextMd);
               scheduleSave({ title, icon, contentMd: nextMd, tags });
@@ -868,10 +1206,46 @@ export function DocumentWorkspace({
         </div>
       </div>
 
+      {/* Document Outline (TOC) Right Drawer */}
+      {tocOpen && headingAnchors.length > 0 && (
+        <aside className="w-60 shrink-0 border-l border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-900/40 overflow-y-auto p-4 hidden sm:block">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+              本页大纲
+            </span>
+            <button
+              type="button"
+              onClick={() => setTocOpen(false)}
+              className="p-1 rounded hover:bg-neutral-200/70 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5 text-neutral-400" />
+            </button>
+          </div>
+          <nav className="space-y-1">
+            {headingAnchors.map((h) => (
+              <button
+                key={h.slug}
+                type="button"
+                onClick={() => scrollToHeadingSlug(h.slug)}
+                style={{ paddingLeft: `${(h.level - 1) * 12 + 8}px` }}
+                className="w-full text-left text-xs py-1 pr-2 rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-indigo-600 dark:hover:text-indigo-400 truncate transition cursor-pointer"
+              >
+                {h.text}
+              </button>
+            ))}
+          </nav>
+          <div className="mt-6 pt-3 border-t border-neutral-200/70 dark:border-neutral-800 text-[11px] text-neutral-400">
+            共 {docStats.totalUnits} 字 · 预计阅读 {docStats.minutes} 分钟
+          </div>
+        </aside>
+      )}
+      </div>
+
       {publishOpen && (
         <PublishModal
           docId={doc.id}
           docTitle={title}
+          coverAssetId={coverAssetId}
           publish={doc.publish}
           onClose={() => setPublishOpen(false)}
           onUpdated={(next: PublishInfo | null) => {
@@ -885,6 +1259,7 @@ export function DocumentWorkspace({
         <RevisionHistoryDrawer
           docId={doc.id}
           docTitle={title}
+          currentContentMd={contentMd}
           autoRevisionEnabled={autoRevisionEnabled}
           onOpenSettings={onOpenSettings}
           onClose={() => setRevisionsOpen(false)}
@@ -892,6 +1267,7 @@ export function DocumentWorkspace({
             setDoc(restored);
             setTitle(restored.title);
             setIcon(restored.icon || '📄');
+            setCoverAssetId(restored.coverAssetId ?? null);
             setContentMd(restored.contentMd);
             setTags(restored.tags);
             versionRef.current = restored.version;

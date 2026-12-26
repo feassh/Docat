@@ -5,16 +5,21 @@ import {
   notificationChannels,
   subscriptionChannels,
   subscriptionDeliveries,
+  subscriptionPayments,
   subscriptions,
+  users,
 } from '@docat/db';
 import {
+  DEFAULT_FX_RATES_TO_USD,
   ErrorCodes,
+  SUPPORTED_CURRENCIES,
   advanceBillingDateUtc,
   computeNextBillingAfter,
   computeSubscriptionNotifyAt,
   convertCurrency,
   createSubscriptionSchema,
   generateId,
+  importSubscriptionsSchema,
   normalizeToMonthlyPrice,
   normalizeToYearlyPrice,
   updateSubscriptionSchema,
@@ -23,6 +28,8 @@ import {
   type SubscriptionAnalytics,
   type SubscriptionDeliveryLogItem,
   type SubscriptionItem,
+  type SubscriptionMonthlySpend,
+  type SubscriptionPaymentItem,
 } from '@docat/shared';
 import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
@@ -36,6 +43,29 @@ subscriptionRoutes.use('*', requireAuth);
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+async function loadUserFxRates(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+): Promise<Record<string, number>> {
+  const row = await db.query.users.findFirst({
+    where: eq(users.id, userId),
+    columns: { fxRatesJson: true },
+  });
+  if (!row?.fxRatesJson) return { ...DEFAULT_FX_RATES_TO_USD };
+  try {
+    const custom = JSON.parse(row.fxRatesJson) as Record<string, number>;
+    return { ...DEFAULT_FX_RATES_TO_USD, ...custom };
+  } catch {
+    return { ...DEFAULT_FX_RATES_TO_USD };
+  }
+}
+
+function escapeCsvCell(val: string | number | boolean | null | undefined): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
 }
 
 function computeNextNotifyOrNull(params: {
@@ -63,6 +93,7 @@ async function hydrateSubscriptions(
   rows: Array<typeof subscriptions.$inferSelect>,
   displayCurrency: string,
   nowMs: number,
+  fxRates: Record<string, number> = DEFAULT_FX_RATES_TO_USD,
 ): Promise<SubscriptionItem[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
@@ -96,7 +127,7 @@ async function hydrateSubscriptions(
       r.billingCycle as BillingCycle,
       r.billingInterval,
     );
-    const monthlyConverted = convertCurrency(monthlyOriginal, r.currency, displayCurrency);
+    const monthlyConverted = convertCurrency(monthlyOriginal, r.currency, displayCurrency, fxRates);
     const daysUntilRenewal = Math.ceil((r.nextBillingAt - nowMs) / 86_400_000);
 
     return {
@@ -138,6 +169,7 @@ function buildAnalytics(
   allRows: Array<typeof subscriptions.$inferSelect>,
   displayCurrency: string,
   nowMs: number,
+  fxRates: Record<string, number> = DEFAULT_FX_RATES_TO_USD,
 ): SubscriptionAnalytics {
   let activeCount = 0;
   let pausedCount = 0;
@@ -168,8 +200,8 @@ function buildAnalytics(
     const cycle = r.billingCycle as BillingCycle;
     const mOrig = normalizeToMonthlyPrice(price, cycle, r.billingInterval);
     const yOrig = normalizeToYearlyPrice(price, cycle, r.billingInterval);
-    const mConv = convertCurrency(mOrig, r.currency, displayCurrency);
-    const yConv = convertCurrency(yOrig, r.currency, displayCurrency);
+    const mConv = convertCurrency(mOrig, r.currency, displayCurrency, fxRates);
+    const yConv = convertCurrency(yOrig, r.currency, displayCurrency, fxRates);
 
     monthlyTotal += mConv;
     yearlyTotal += yConv;
@@ -178,7 +210,7 @@ function buildAnalytics(
       upcoming7DaysCount++;
     }
     if (r.nextBillingAt >= nowMs - 86_400_000 && r.nextBillingAt <= in30Days) {
-      upcoming30DaysTotal += convertCurrency(price, r.currency, displayCurrency);
+      upcoming30DaysTotal += convertCurrency(price, r.currency, displayCurrency, fxRates);
     }
 
     const cat = catMap.get(r.category) ?? { count: 0, monthlyTotal: 0 };
@@ -210,7 +242,7 @@ function buildAnalytics(
   };
 }
 
-// 1. List subscriptions + Wallos-style analytics summary
+// 1. List subscriptions + Wallos-style analytics summary (uses user's custom/synced FX rates)
 subscriptionRoutes.get('/', async (c) => {
   const { workspaceId, userId } = getAuth(c);
   const statusFilter = c.req.query('status');
@@ -219,7 +251,161 @@ subscriptionRoutes.get('/', async (c) => {
   const db = createDb(c.env.DB);
   const now = Date.now();
 
-  const allRows = await db
+  const [allRows, fxRates] = await Promise.all([
+    db
+      .select()
+      .from(subscriptions)
+      .where(
+        and(
+          eq(subscriptions.workspaceId, workspaceId),
+          eq(subscriptions.userId, userId),
+          isNull(subscriptions.deletedAt),
+        ),
+      )
+      .orderBy(asc(subscriptions.nextBillingAt), desc(subscriptions.createdAt)),
+    loadUserFxRates(db, userId),
+  ]);
+
+  const analytics = buildAnalytics(allRows, displayCurrency, now, fxRates);
+
+  const filtered = allRows.filter((r) => {
+    if (statusFilter && statusFilter !== 'all' && r.status !== statusFilter) return false;
+    if (categoryFilter && categoryFilter !== 'all' && r.category !== categoryFilter) return false;
+    return true;
+  });
+
+  const items = await hydrateSubscriptions(db, filtered, displayCurrency, now, fxRates);
+  return ok(c, { items, analytics, fxRates });
+});
+
+// 1b. Historical payment ledger & last-6-months real spending trend
+subscriptionRoutes.get('/payments', async (c) => {
+  const { workspaceId, userId } = getAuth(c);
+  const displayCurrency = (c.req.query('currency') || 'CNY').toUpperCase();
+  const limit = Math.min(200, Math.max(1, Number.parseInt(c.req.query('limit') ?? '50', 10) || 50));
+  const db = createDb(c.env.DB);
+
+  const [rows, fxRates] = await Promise.all([
+    db
+      .select({
+        id: subscriptionPayments.id,
+        subscriptionId: subscriptionPayments.subscriptionId,
+        subscriptionName: subscriptions.name,
+        subscriptionIcon: subscriptions.icon,
+        amountCents: subscriptionPayments.amountCents,
+        currency: subscriptionPayments.currency,
+        paidAt: subscriptionPayments.paidAt,
+        note: subscriptionPayments.note,
+        createdAt: subscriptionPayments.createdAt,
+      })
+      .from(subscriptionPayments)
+      .innerJoin(subscriptions, eq(subscriptions.id, subscriptionPayments.subscriptionId))
+      .where(
+        and(
+          eq(subscriptionPayments.workspaceId, workspaceId),
+          eq(subscriptionPayments.userId, userId),
+        ),
+      )
+      .orderBy(desc(subscriptionPayments.paidAt))
+      .limit(limit),
+    loadUserFxRates(db, userId),
+  ]);
+
+  const items: SubscriptionPaymentItem[] = rows.map((r) => {
+    const amount = r.amountCents / 100;
+    const amountConverted = round2(convertCurrency(amount, r.currency, displayCurrency, fxRates));
+    return {
+      id: r.id,
+      subscriptionId: r.subscriptionId,
+      subscriptionName: r.subscriptionName,
+      subscriptionIcon: r.subscriptionIcon,
+      amount,
+      currency: r.currency,
+      amountConverted,
+      paidAt: r.paidAt,
+      note: r.note,
+      createdAt: r.createdAt,
+    };
+  });
+
+  // Aggregate last 6 calendar months
+  const nowDate = new Date();
+  const monthBuckets = new Map<string, { totalConverted: number; paymentCount: number }>();
+  for (let offset = 5; offset >= 0; offset--) {
+    const d = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() - offset, 1));
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    monthBuckets.set(key, { totalConverted: 0, paymentCount: 0 });
+  }
+  for (const item of items) {
+    const d = new Date(item.paidAt);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const bucket = monthBuckets.get(key);
+    if (bucket) {
+      bucket.totalConverted = round2(bucket.totalConverted + item.amountConverted);
+      bucket.paymentCount++;
+    }
+  }
+
+  const monthlyTrend: SubscriptionMonthlySpend[] = Array.from(monthBuckets.entries()).map(
+    ([month, v]) => ({
+      month,
+      totalConverted: v.totalConverted,
+      paymentCount: v.paymentCount,
+    }),
+  );
+
+  return ok(c, { displayCurrency, items, monthlyTrend });
+});
+
+// 1c. Sync live reference FX rates (USD base) into user preferences
+subscriptionRoutes.post('/fx-rates/sync', async (c) => {
+  const { userId } = getAuth(c);
+  const db = createDb(c.env.DB);
+  const now = Date.now();
+
+  let remoteRates: Record<string, number> | null = null;
+  try {
+    const res = await fetch('https://open.er-api.com/v6/latest/USD', {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { rates?: Record<string, number> };
+      if (json.rates && typeof json.rates === 'object') {
+        remoteRates = json.rates;
+      }
+    }
+  } catch {
+    remoteRates = null;
+  }
+
+  if (!remoteRates) {
+    throw new AppError(502, ErrorCodes.INTERNAL_ERROR, '同步在线参考汇率失败，请稍后重试或手动填写汇率');
+  }
+
+  const nextRates: Record<string, number> = { ...DEFAULT_FX_RATES_TO_USD };
+  for (const code of SUPPORTED_CURRENCIES) {
+    const val = remoteRates[code];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      nextRates[code] = Math.round(val * 10000) / 10000;
+    }
+  }
+  nextRates.USD = 1;
+
+  await db
+    .update(users)
+    .set({ fxRatesJson: JSON.stringify(nextRates), updatedAt: now })
+    .where(eq(users.id, userId));
+
+  return ok(c, { rates: nextRates, syncedAt: now });
+});
+
+// 1d. Export subscriptions as JSON or UTF-8 CSV
+subscriptionRoutes.get('/export', async (c) => {
+  const { workspaceId, userId } = getAuth(c);
+  const format = (c.req.query('format') || 'json').toLowerCase();
+  const db = createDb(c.env.DB);
+
+  const rows = await db
     .select()
     .from(subscriptions)
     .where(
@@ -229,18 +415,158 @@ subscriptionRoutes.get('/', async (c) => {
         isNull(subscriptions.deletedAt),
       ),
     )
-    .orderBy(asc(subscriptions.nextBillingAt), desc(subscriptions.createdAt));
+    .orderBy(asc(subscriptions.nextBillingAt));
 
-  const analytics = buildAnalytics(allRows, displayCurrency, now);
+  const dateStr = new Date().toISOString().slice(0, 10);
 
-  const filtered = allRows.filter((r) => {
-    if (statusFilter && statusFilter !== 'all' && r.status !== statusFilter) return false;
-    if (categoryFilter && categoryFilter !== 'all' && r.category !== categoryFilter) return false;
-    return true;
+  if (format === 'csv') {
+    const headers = [
+      'name', 'icon', 'price', 'currency', 'billingCycle', 'billingInterval',
+      'startDate', 'nextBillingAt', 'autoRenew', 'category', 'paymentMethod',
+      'status', 'notifyEnabled', 'notifyDaysBefore', 'notifyHour', 'timezone', 'url', 'notes',
+    ];
+    const lines = [
+      headers.join(','),
+      ...rows.map((r) =>
+        [
+          r.name, r.icon ?? '', (r.priceCents / 100).toFixed(2), r.currency,
+          r.billingCycle, r.billingInterval,
+          new Date(r.startDate).toISOString().slice(0, 10),
+          new Date(r.nextBillingAt).toISOString().slice(0, 10),
+          Boolean(r.autoRenew), r.category, r.paymentMethod ?? '',
+          r.status, Boolean(r.notifyEnabled), r.notifyDaysBefore, r.notifyHour,
+          r.timezone, r.url ?? '', r.notes ?? '',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    return new Response(`\uFEFF${lines.join('\r\n')}`, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="docat-subscriptions-${dateStr}.csv"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    items: rows.map((r) => ({
+      name: r.name,
+      icon: r.icon,
+      price: r.priceCents / 100,
+      currency: r.currency,
+      billingCycle: r.billingCycle,
+      billingInterval: r.billingInterval,
+      startDate: r.startDate,
+      nextBillingAt: r.nextBillingAt,
+      autoRenew: Boolean(r.autoRenew),
+      category: r.category,
+      paymentMethod: r.paymentMethod,
+      status: r.status,
+      notifyEnabled: Boolean(r.notifyEnabled),
+      notifyDaysBefore: r.notifyDaysBefore,
+      notifyHour: r.notifyHour,
+      timezone: r.timezone,
+      url: r.url,
+      notes: r.notes,
+    })),
+  };
+
+  return new Response(JSON.stringify(payload, null, 2), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="docat-subscriptions-${dateStr}.json"`,
+      'Cache-Control': 'no-store',
+    },
   });
+});
 
-  const items = await hydrateSubscriptions(db, filtered, displayCurrency, now);
-  return ok(c, { items, analytics });
+// 1e. Bulk import subscriptions from JSON
+subscriptionRoutes.post('/import', async (c) => {
+  const { workspaceId, userId } = getAuth(c);
+  const input = await parseJsonBody(c, importSubscriptionsSchema);
+  const db = createDb(c.env.DB);
+  const now = Date.now();
+
+  const defaultChannels = await db
+    .select({ id: notificationChannels.id })
+    .from(notificationChannels)
+    .where(
+      and(
+        eq(notificationChannels.userId, userId),
+        eq(notificationChannels.isDefault, 1),
+        eq(notificationChannels.isEnabled, 1),
+      ),
+    );
+  const defaultIds = defaultChannels.map((ch) => ch.id);
+
+  let imported = 0;
+  for (const item of input.items) {
+    const nextBillingAt =
+      item.nextBillingAt ??
+      computeNextBillingAfter({
+        billingAnchorUtcMs: item.startDate,
+        cycle: item.billingCycle,
+        interval: item.billingInterval,
+        timezone: item.timezone,
+        afterUtcMs: now - 86_400_000,
+      });
+
+    const nextNotifyAt = computeNextNotifyOrNull({
+      status: item.status,
+      notifyEnabled: item.notifyEnabled,
+      nextBillingAt,
+      notifyDaysBefore: item.notifyDaysBefore,
+      notifyHour: item.notifyHour,
+      timezone: item.timezone,
+      nowMs: now,
+    });
+
+    const subId = generateId();
+    const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+    await db.insert(subscriptions).values({
+      id: subId,
+      workspaceId,
+      userId,
+      documentId: null,
+      name: item.name,
+      icon: item.icon ?? '💳',
+      url: item.url ? item.url : null,
+      notes: item.notes ?? null,
+      priceCents: Math.round(item.price * 100),
+      currency: item.currency.toUpperCase(),
+      billingCycle: item.billingCycle,
+      billingInterval: item.billingInterval,
+      startDate: item.startDate,
+      nextBillingAt,
+      autoRenew: item.autoRenew ? 1 : 0,
+      category: item.category || '未分类',
+      paymentMethod: item.paymentMethod ?? null,
+      status: item.status,
+      notifyEnabled: item.notifyEnabled ? 1 : 0,
+      notifyDaysBefore: item.notifyDaysBefore,
+      notifyHour: item.notifyHour,
+      timezone: item.timezone,
+      nextNotifyAt,
+      version: 1,
+      syncSeq,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    if (defaultIds.length > 0) {
+      await db.insert(subscriptionChannels).values(
+        defaultIds.map((channelId) => ({ subscriptionId: subId, channelId })),
+      );
+    }
+    imported++;
+  }
+
+  return ok(c, { imported, importedCount: imported }, 201);
 });
 
 // 2. Create subscription
@@ -501,20 +827,34 @@ subscriptionRoutes.post('/:id/renew', async (c) => {
   });
 
   const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
-  await db
-    .update(subscriptions)
-    .set({
-      status: 'active',
-      nextBillingAt,
-      nextNotifyAt,
-      version: existing.version + 1,
-      syncSeq,
-      updatedAt: now,
-    })
-    .where(eq(subscriptions.id, id));
+  await Promise.all([
+    db
+      .update(subscriptions)
+      .set({
+        status: 'active',
+        nextBillingAt,
+        nextNotifyAt,
+        version: existing.version + 1,
+        syncSeq,
+        updatedAt: now,
+      })
+      .where(eq(subscriptions.id, id)),
+    db.insert(subscriptionPayments).values({
+      id: generateId(),
+      subscriptionId: existing.id,
+      workspaceId,
+      userId,
+      amountCents: existing.priceCents,
+      currency: existing.currency,
+      paidAt: now,
+      note: '手动确认续费',
+      createdAt: now,
+    }),
+  ]);
 
   const updated = (await db.query.subscriptions.findFirst({ where: eq(subscriptions.id, id) }))!;
-  const [hydrated] = await hydrateSubscriptions(db, [updated], updated.currency, now);
+  const fxRates = await loadUserFxRates(db, userId);
+  const [hydrated] = await hydrateSubscriptions(db, [updated], updated.currency, now, fxRates);
   return ok(c, hydrated!);
 });
 

@@ -1,11 +1,26 @@
 import type { PublishInfo } from '@docat/shared';
-import { Check, Copy, ExternalLink, FolderTree, Globe, Lock, RefreshCw, Trash2, X } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import {
+  Check,
+  Copy,
+  Eye,
+  ExternalLink,
+  FolderTree,
+  Globe,
+  ImagePlus,
+  Lock,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useRef, useState, type FormEvent } from 'react';
 import { api, ApiClientError } from '../lib/api';
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
 
 interface PublishModalProps {
   docId: string;
   docTitle: string;
+  coverAssetId?: string | null;
   publish: PublishInfo | null;
   onClose: () => void;
   onUpdated: (next: PublishInfo | null) => void;
@@ -19,7 +34,14 @@ function toDatetimeLocal(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: PublishModalProps) {
+export function PublishModal({
+  docId,
+  docTitle,
+  coverAssetId = null,
+  publish,
+  onClose,
+  onUpdated,
+}: PublishModalProps) {
   const [slug, setSlug] = useState(publish?.slug ?? '');
   const [visibility, setVisibility] = useState<'unlisted' | 'public'>(
     publish?.visibility ?? 'unlisted',
@@ -35,6 +57,11 @@ export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: P
     publish?.expiresAt ? toDatetimeLocal(publish.expiresAt) : '',
   );
   const [seoDescription, setSeoDescription] = useState(publish?.seoDescription ?? '');
+  const [ogImageAssetId, setOgImageAssetId] = useState<string | null>(
+    publish?.ogImageAssetId ?? coverAssetId ?? null,
+  );
+  const [ogUploading, setOgUploading] = useState(false);
+  const ogInputRef = useRef<HTMLInputElement | null>(null);
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,6 +88,7 @@ export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: P
         password: password.trim() ? password.trim() : undefined,
         clearPassword,
         seoDescription: seoDescription.trim() || null,
+        ogImageAssetId,
         expiresAt: resolveExpiresAt(),
       });
       setSlug(updated.slug);
@@ -112,11 +140,17 @@ export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: P
         <form onSubmit={handlePublish} className="p-5 space-y-4 overflow-y-auto">
           {publish && (
             <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3.5 space-y-2">
-              <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                <span>
-                  已发布快照 (v{publish.publishedVersion})
-                  {publish.includeChildren && ` · 整棵知识库 (${publish.publishedPageCount} 页)`}
-                  {publish.hasUnpublishedChanges && ' · 有未发布的新改动'}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  <span>
+                    已发布快照 (v{publish.publishedVersion})
+                    {publish.includeChildren && ` · 整棵知识库 (${publish.publishedPageCount} 页)`}
+                    {publish.hasUnpublishedChanges && ' · 有未发布的新改动'}
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/60 text-[10px]">
+                    <Eye className="w-3 h-3" />
+                    {publish.viewCount ?? 0} 次访问
+                  </span>
                 </span>
                 <a
                   href={`${publish.publicUrl}?preview=1`}
@@ -275,6 +309,76 @@ export function PublishModal({ docId, docTitle, publish, onClose, onUpdated }: P
               placeholder="留空则自动提取正文前 160 字"
               className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-transparent px-3 py-2 text-sm"
             />
+          </div>
+
+          {/* OG / Cover Image Selector */}
+          <div>
+            <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+              公开页封面与社交媒体分享图 (og:image)
+            </label>
+            <input
+              ref={ogInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+              className="hidden"
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (!f) return;
+                setOgUploading(true);
+                setError(null);
+                try {
+                  const uploaded = await api.uploadAsset(f);
+                  setOgImageAssetId(uploaded.id);
+                } catch (err) {
+                  setError(err instanceof ApiClientError ? err.message : '上传分享图失败');
+                } finally {
+                  setOgUploading(false);
+                }
+              }}
+            />
+            <div className="flex items-center gap-2.5">
+              {ogImageAssetId ? (
+                <img
+                  src={`${API_BASE}/api/v1/assets/${ogImageAssetId}`}
+                  alt="OG 预览"
+                  className="w-20 h-12 rounded-lg object-cover border border-neutral-200 dark:border-neutral-700 shrink-0"
+                />
+              ) : (
+                <div className="w-20 h-12 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 flex items-center justify-center text-[10px] text-neutral-400 shrink-0">
+                  无封面图
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  disabled={ogUploading}
+                  onClick={() => ogInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  {ogUploading ? '上传中...' : '上传分享图'}
+                </button>
+                {coverAssetId && ogImageAssetId !== coverAssetId && (
+                  <button
+                    type="button"
+                    onClick={() => setOgImageAssetId(coverAssetId)}
+                    className="px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                  >
+                    复用文档封面
+                  </button>
+                )}
+                {ogImageAssetId && (
+                  <button
+                    type="button"
+                    onClick={() => setOgImageAssetId(null)}
+                    className="px-2 py-1.5 rounded-lg text-neutral-500 hover:text-red-600 cursor-pointer"
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           <label className="flex items-start gap-2.5 p-3 rounded-xl bg-neutral-50 dark:bg-neutral-800/60 cursor-pointer">

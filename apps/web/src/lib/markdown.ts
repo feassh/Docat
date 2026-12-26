@@ -11,11 +11,21 @@ export function markdownToEditorHtml(md: string): string {
   if (!md || !md.trim()) return '<p></p>';
   const { html } = compileMarkdown(md, {
     assetUrlPrefix: `${API_BASE}/api/v1/assets`,
+    highlightCode: false,
   });
 
   if (typeof DOMParser === 'undefined') return html;
 
   const doc = new DOMParser().parseFromString(html, 'text/html');
+  // Propagate `pre[data-lang]` to inner `code.language-*` so TipTap StarterKit CodeBlock preserves language
+  doc.querySelectorAll('pre[data-lang]').forEach((pre) => {
+    const lang = pre.getAttribute('data-lang');
+    const code = pre.querySelector('code');
+    if (lang && code && !code.className.includes('language-')) {
+      code.className = `language-${lang}`;
+    }
+  });
+
   doc.querySelectorAll('ul.contains-task-list').forEach((ul) => {
     ul.setAttribute('data-type', 'taskList');
     ul.querySelectorAll(':scope > li.task-list-item').forEach((li) => {
@@ -78,6 +88,22 @@ function createTurndown(): TurndownService {
     },
   });
 
+  // Preserve fenced code block language (`pre > code.language-*`)
+  td.addRule('tiptapFencedCodeBlock', {
+    filter: (node) =>
+      node.nodeName === 'PRE' &&
+      Boolean(node.firstChild && node.firstChild.nodeName === 'CODE'),
+    replacement: (_content, node) => {
+      const codeEl = node.firstChild as HTMLElement;
+      const cls = codeEl.getAttribute('class') || '';
+      const langMatch = /language-([a-z0-9_+#.-]+)/i.exec(cls);
+      const lang = langMatch?.[1] ?? '';
+      const raw = (codeEl.textContent ?? '').replace(/\n$/, '');
+      const fence = raw.includes('```') ? '~~~~' : '```';
+      return `\n\n${fence}${lang}\n${raw}\n${fence}\n\n`;
+    },
+  });
+
   // Normalize private asset URLs back to portable `docat-asset://{uuid}`
   td.addRule('docatImage', {
     filter: 'img',
@@ -90,6 +116,24 @@ function createTurndown(): TurndownService {
         src = `docat-asset://${assetMatch[1].toLowerCase()}`;
       }
       return src ? `![${alt}](${src})` : '';
+    },
+  });
+
+  // Normalize file attachment links pointing to `/api/v1/assets/{uuid}` back to `docat-asset://{uuid}`
+  td.addRule('docatAssetLink', {
+    filter: (node) => {
+      if (node.nodeName !== 'A') return false;
+      const href = (node as HTMLAnchorElement).getAttribute('href') ?? '';
+      return /\/api\/v1\/assets\/[0-9a-f-]{36}/i.test(href);
+    },
+    replacement: (content, node) => {
+      const href = (node as HTMLAnchorElement).getAttribute('href') ?? '';
+      const assetMatch = /\/api\/v1\/assets\/([0-9a-f-]{36})/i.exec(href);
+      const label = content.trim() || '附件';
+      if (assetMatch && assetMatch[1]) {
+        return `[${label}](docat-asset://${assetMatch[1].toLowerCase()})`;
+      }
+      return `[${label}](${href})`;
     },
   });
 

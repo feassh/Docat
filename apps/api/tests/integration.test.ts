@@ -33,6 +33,10 @@ const MIGRATION_0005_SQL = readFileSync(
   resolve(__dirname, '../../../packages/db/migrations/0005_security_admin_gc.sql'),
   'utf8',
 );
+const MIGRATION_0006_SQL = readFileSync(
+  resolve(__dirname, '../../../packages/db/migrations/0006_p1_enhancements.sql'),
+  'utf8',
+);
 
 /**
  * Lightweight D1Database adapter over Node 24's built-in `node:sqlite` (DatabaseSync),
@@ -46,6 +50,7 @@ function createSqliteD1(): D1Database {
   sqlite.exec(MIGRATION_0003_SQL);
   sqlite.exec(MIGRATION_0004_SQL);
   sqlite.exec(MIGRATION_0005_SQL);
+  sqlite.exec(MIGRATION_0006_SQL);
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => ({
     bind(...values: unknown[]) {
@@ -90,8 +95,9 @@ function createSqliteD1(): D1Database {
       };
     },
     async raw<T = unknown[]>() {
-      const rows = sqlite.prepare(sql).all(...(bound as never[])) as Array<Record<string, unknown>>;
-      return rows.map((r) => Object.values(r)) as T[];
+      const stmt = sqlite.prepare(sql);
+      stmt.setReturnArrays(true);
+      return stmt.all(...(bound as never[])) as unknown as T[];
     },
   } as unknown as D1PreparedStatement);
 
@@ -1756,5 +1762,455 @@ describe('Docat Phase 1 End-to-End Integration', () => {
     );
     expect(emptyRes.status).toBe(200);
     expect(((await emptyRes.json()) as any).data.purgedDocs).toBeGreaterThanOrEqual(4);
+  });
+
+  it('verifies P1 end-to-end: channel edit/retry/auto-pause, VAPID, recurring occurrence complete, .ics subscriptions, cross-module search, doc todos/duplicate/archive, subtree auto-sync + PV, and subscription payments/FX/export/import', async () => {
+    const apiApp = createApiApp();
+    const publicApp = createPublicApp();
+    const { env, publicEnv, queued } = createTestEnv();
+    env.VAPID_PUBLIC_KEY = 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U';
+    env.VAPID_PRIVATE_KEY = 'test-vapid-private-key-placeholder-32bytes';
+
+    // 1. Register user
+    const reg = await apiApp.request(
+      'http://localhost/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Type': 'native' },
+        body: JSON.stringify({ email: 'p1@example.com', password: 'Password123!', displayName: 'P1User' }),
+      },
+      env,
+    );
+    expect(reg.status).toBe(201);
+    const regData = ((await reg.json()) as any).data;
+    const token: string = regData.tokens.accessToken;
+    const calToken: string = regData.user.calendarFeedToken;
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // 2. Web Push VAPID public key endpoint
+    const vapidRes = await apiApp.request(
+      'http://localhost/api/v1/channels/web-push/vapid-key',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(vapidRes.status).toBe(200);
+    const vapidData = ((await vapidRes.json()) as any).data;
+    expect(vapidData.configured).toBe(true);
+    expect(vapidData.publicKey).toBe(env.VAPID_PUBLIC_KEY);
+
+    // 3. Create webhook channel, edit name + partial config without wiping secret
+    const chRes = await apiApp.request(
+      'http://localhost/api/v1/channels',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          type: 'webhook',
+          name: '原名称',
+          config: { url: 'https://hooks.example.com/p1', method: 'POST', secret: 'super-secret-hmac' },
+          isDefault: true,
+        }),
+      },
+      env,
+    );
+    expect(chRes.status).toBe(201);
+    const ch = ((await chRes.json()) as any).data;
+
+    const chPatchRes = await apiApp.request(
+      `http://localhost/api/v1/channels/${ch.id}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ name: '更新后渠道', config: { bodyTemplate: '{"msg":"{{title}}"}' } }),
+      },
+      env,
+    );
+    expect(chPatchRes.status).toBe(200);
+    const chPatched = ((await chPatchRes.json()) as any).data;
+    expect(chPatched.name).toBe('更新后渠道');
+    expect(chPatched.maskedConfig.hasSecret).toBe(true);
+    expect(chPatched.maskedConfig.hasBodyTemplate).toBe(true);
+    expect(chPatched.maskedConfig.url).toContain('hooks.example.com');
+
+    // 4. Recurring reminder: complete occurrence advances nextTriggerAt; complete series terminates it
+    const futureStart = Date.now() + 3600_000;
+    const remRes = await apiApp.request(
+      'http://localhost/api/v1/reminders',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: '每周站会同步',
+          description: '同步进度与风险',
+          startAt: futureStart,
+          timezone: 'Asia/Shanghai',
+          rrule: 'FREQ=DAILY;INTERVAL=1',
+          channelIds: [ch.id],
+        }),
+      },
+      env,
+    );
+    expect(remRes.status).toBe(201);
+    const rem = ((await remRes.json()) as any).data;
+    const origTrigger: number = rem.nextTriggerAt;
+
+    const compOccRes = await apiApp.request(
+      `http://localhost/api/v1/reminders/${rem.id}/complete`,
+      { method: 'POST', headers, body: JSON.stringify({ mode: 'occurrence' }) },
+      env,
+    );
+    expect(compOccRes.status).toBe(200);
+    const remAfterOcc = ((await compOccRes.json()) as any).data;
+    expect(remAfterOcc.status).toBe('active');
+    expect(remAfterOcc.nextTriggerAt).toBeGreaterThan(origTrigger);
+
+    // 5. Global delivery monitor + manual retry + 5 consecutive failures auto-pause channel
+    for (let i = 0; i < 5; i++) {
+      await apiApp.request(
+        `http://localhost/api/v1/reminders/${rem.id}/trigger-now`,
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+        env,
+      );
+      const msg = queued.pop()!;
+      await processSingleDelivery(env, msg, {
+        fetchImpl: async () => new Response('invalid token', { status: 400 }),
+      });
+    }
+
+    // Channel must now be auto-paused (isEnabled = false) after 5 consecutive permanent failures
+    const chListAfterPause = await apiApp.request(
+      'http://localhost/api/v1/channels',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const chAfterPause = (((await chListAfterPause.json()) as any).data.items as Array<any>).find(
+      (x) => x.id === ch.id,
+    );
+    expect(chAfterPause.isEnabled).toBe(false);
+    expect(chAfterPause.lastError).toContain('已自动暂停');
+
+    // Re-enable channel, inspect global delivery logs, and manually retry a failed delivery
+    await apiApp.request(
+      `http://localhost/api/v1/channels/${ch.id}`,
+      { method: 'PATCH', headers, body: JSON.stringify({ isEnabled: true }) },
+      env,
+    );
+    const globalLogsRes = await apiApp.request(
+      'http://localhost/api/v1/channels/deliveries?status=failed',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(globalLogsRes.status).toBe(200);
+    const failedLogs = ((await globalLogsRes.json()) as any).data.items as Array<any>;
+    expect(failedLogs.length).toBeGreaterThanOrEqual(5);
+
+    const retryRes = await apiApp.request(
+      `http://localhost/api/v1/channels/deliveries/reminder/${failedLogs[0].id}/retry`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(retryRes.status).toBe(200);
+    expect(queued.length).toBe(1);
+
+    // Complete recurring series terminates it cleanly
+    const compSeriesRes = await apiApp.request(
+      `http://localhost/api/v1/reminders/${rem.id}/complete`,
+      { method: 'POST', headers, body: JSON.stringify({ mode: 'series' }) },
+      env,
+    );
+    expect(compSeriesRes.status).toBe(200);
+    expect(((await compSeriesRes.json()) as any).data.status).toBe('completed');
+
+    // 6. Documents P1: todos aggregator + toggle-todo + duplicate + archive + cover + subtree autoPublish + PV tracking
+    const coverForm = new FormData();
+    coverForm.append('file', new File([new Uint8Array([137, 80, 78, 71, 9])], 'cover.png', { type: 'image/png' }));
+    const coverUpload = await apiApp.request(
+      'http://localhost/api/v1/assets/upload',
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: coverForm },
+      env,
+    );
+    const coverAsset = ((await coverUpload.json()) as any).data;
+
+    const rootDocRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: '产品手册首页',
+          contentMd: '# 产品手册\n\n- [ ] 整理上线清单\n- [x] 完成架构评审\n',
+        }),
+      },
+      env,
+    );
+    const rootDoc = ((await rootDocRes.json()) as any).data;
+
+    // Attach cover image
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}`,
+      { method: 'PATCH', headers, body: JSON.stringify({ coverAssetId: coverAsset.id, version: 1 }) },
+      env,
+    );
+
+    // Create child doc under rootDoc
+    const subDocRes = await apiApp.request(
+      'http://localhost/api/v1/documents',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          parentId: rootDoc.id,
+          title: '子指南',
+          contentMd: '原始子页内容',
+        }),
+      },
+      env,
+    );
+    const subDoc = ((await subDocRes.json()) as any).data;
+
+    // Publish rootDoc as auto-syncing subtree knowledge base
+    const pubRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${rootDoc.id}/publish`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          slug: 'p1-handbook',
+          visibility: 'public',
+          includeChildren: true,
+          autoPublish: true,
+        }),
+      },
+      env,
+    );
+    expect(pubRes.status).toBe(200);
+
+    // Editing child doc automatically republishes parent subtree KV snapshot!
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${subDoc.id}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ contentMd: '子页面自动同步后的新内容', version: 1 }),
+      },
+      env,
+    );
+
+    const publicChildRes = await publicApp.request(
+      'http://localhost/p/p1-handbook/page-' + subDoc.id.replace(/-/g, '').slice(-6),
+      { headers: { 'User-Agent': 'Mozilla/5.0 Chrome/120.0' } },
+      publicEnv,
+    );
+    expect(publicChildRes.status).toBe(200);
+    const publicChildHtml = await publicChildRes.text();
+    expect(publicChildHtml).toContain('子页面自动同步后的新内容');
+    expect(publicChildHtml).toContain('treeSearchInput');
+
+    // Visit root page -> increments PV viewCount & renders og:image from doc coverAssetId
+    const publicRootRes = await publicApp.request(
+      'http://localhost/p/p1-handbook',
+      { headers: { 'User-Agent': 'Mozilla/5.0 Chrome/120.0' } },
+      publicEnv,
+    );
+    expect(publicRootRes.status).toBe(200);
+    const publicRootHtml = await publicRootRes.text();
+    expect(publicRootHtml).toContain(`property="og:image"`);
+    expect(publicRootHtml).toContain(coverAsset.id);
+
+    // Centralized GET /documents/published reports viewCount >= 2
+    const pubListRes = await apiApp.request(
+      'http://localhost/api/v1/documents/published',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(pubListRes.status).toBe(200);
+    const pubSummary = (((await pubListRes.json()) as any).data.items as Array<any>)[0];
+    expect(pubSummary.slug).toBe('p1-handbook');
+    expect(pubSummary.viewCount).toBeGreaterThanOrEqual(2);
+
+    // Workspace TODO aggregator & toggle-todo
+    const todosRes = await apiApp.request(
+      'http://localhost/api/v1/documents/todos?status=all',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(todosRes.status).toBe(200);
+    const todosData = ((await todosRes.json()) as any).data;
+    const rootTodos = (todosData.items as Array<any>).filter((t) => t.docId === rootDoc.id);
+    expect(rootTodos.length).toBe(2);
+    const openTodo = rootTodos.find((t) => !t.checked);
+    expect(openTodo.text).toBe('整理上线清单');
+    const toggleRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${openTodo.docId}/toggle-todo`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ lineIndex: openTodo.lineIndex, checked: true }),
+      },
+      env,
+    );
+    expect(toggleRes.status).toBe(200);
+    const todosAfter = ((await (await apiApp.request(
+      'http://localhost/api/v1/documents/todos?status=open',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    )).json()) as any).data;
+    expect(todosAfter.openCount).toBe(todosData.openCount - 1);
+    expect((todosAfter.items as Array<any>).some((t) => t.docId === rootDoc.id)).toBe(false);
+
+    // Duplicate & Archive document
+    const dupRes = await apiApp.request(
+      `http://localhost/api/v1/documents/${subDoc.id}/duplicate`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(dupRes.status).toBe(201);
+    const dupDoc = ((await dupRes.json()) as any).data;
+    expect(dupDoc.title).toContain('(副本)');
+
+    await apiApp.request(
+      `http://localhost/api/v1/documents/${dupDoc.id}`,
+      { method: 'PATCH', headers, body: JSON.stringify({ isArchived: true, version: 1 }) },
+      env,
+    );
+    const treeRes = await apiApp.request(
+      'http://localhost/api/v1/documents/tree',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const treeDup = (((await treeRes.json()) as any).data.items as Array<any>).find(
+      (n) => n.id === dupDoc.id,
+    );
+    expect(treeDup.isArchived).toBe(true);
+
+    // 7. Subscriptions P1: payments ledger, custom FX rates, .ics feed with subscriptions, CSV/JSON export & import, cross-module search
+    const subCreateRes = await apiApp.request(
+      'http://localhost/api/v1/subscriptions',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'Cloudflare Pro 套餐',
+          price: 10,
+          currency: 'USD',
+          billingCycle: 'monthly',
+          billingInterval: 1,
+          startDate: Date.UTC(2026, 0, 15, 4, 0, 0),
+          nextBillingAt: Date.UTC(2026, 5, 15, 4, 0, 0),
+          autoRenew: true,
+          category: '云服务',
+          notifyEnabled: true,
+          notifyDaysBefore: 3,
+          notifyHour: 9,
+          timezone: 'Asia/Shanghai',
+        }),
+      },
+      env,
+    );
+    expect(subCreateRes.status).toBe(201);
+    const subItem = ((await subCreateRes.json()) as any).data;
+
+    // Manual renew records a payment row in subscription_payments
+    const manualRenew = await apiApp.request(
+      `http://localhost/api/v1/subscriptions/${subItem.id}/renew`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(manualRenew.status).toBe(200);
+
+    // Update custom FX rate: 1 USD = 8 CNY -> $10/month becomes ¥80/month
+    await apiApp.request(
+      'http://localhost/api/v1/auth/me',
+      { method: 'PATCH', headers, body: JSON.stringify({ fxRates: { USD: 1, CNY: 8 } }) },
+      env,
+    );
+    const subListCustomFx = await apiApp.request(
+      'http://localhost/api/v1/subscriptions?currency=CNY',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(((await subListCustomFx.json()) as any).data.analytics.monthlyTotal).toBe(80);
+
+    const paymentsRes = await apiApp.request(
+      'http://localhost/api/v1/subscriptions/payments?currency=CNY',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(paymentsRes.status).toBe(200);
+    const payData = ((await paymentsRes.json()) as any).data;
+    expect(payData.items.length).toBe(1);
+    expect(payData.items[0].amountConverted).toBe(80);
+    expect(payData.monthlyTrend.length).toBe(6);
+
+    // .ics feed includes active subscription renewal event by default, and omits it when ?includeSubscriptions=0
+    const icsWithSub = await apiApp.request(
+      `http://localhost/api/v1/calendar/${calToken}.ics`,
+      {},
+      env,
+    );
+    expect(icsWithSub.status).toBe(200);
+    const icsText = await icsWithSub.text();
+    expect(icsText).toContain('Cloudflare Pro 套餐');
+    expect(icsText).toContain('FREQ=MONTHLY');
+
+    const icsNoSub = await apiApp.request(
+      `http://localhost/api/v1/calendar/${calToken}.ics?includeSubscriptions=0`,
+      {},
+      env,
+    );
+    expect(await icsNoSub.text()).not.toContain('Cloudflare Pro 套餐');
+
+    // Export CSV & JSON + Import JSON
+    const csvExport = await apiApp.request(
+      'http://localhost/api/v1/subscriptions/export?format=csv',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(csvExport.status).toBe(200);
+    expect(await csvExport.text()).toContain('Cloudflare Pro 套餐');
+
+    const jsonExport = await apiApp.request(
+      'http://localhost/api/v1/subscriptions/export?format=json',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const exportedObj = JSON.parse(await jsonExport.text()) as { items: Array<any> };
+    expect(exportedObj.items.length).toBe(1);
+
+    const importSubRes = await apiApp.request(
+      'http://localhost/api/v1/subscriptions/import',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          items: [
+            {
+              ...exportedObj.items[0],
+              name: '导入的新订阅',
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(importSubRes.status).toBe(201);
+    expect(((await importSubRes.json()) as any).data.importedCount).toBe(1);
+
+    // Cross-module search finds documents, reminders, AND subscriptions
+    const searchSub = await apiApp.request(
+      'http://localhost/api/v1/search?q=Cloudflare',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const searchSubData = ((await searchSub.json()) as any).data;
+    expect(searchSubData.subscriptions.some((s: any) => s.name.includes('Cloudflare'))).toBe(true);
+
+    const searchRem = await apiApp.request(
+      'http://localhost/api/v1/search?q=站会',
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    const searchRemData = ((await searchRem.json()) as any).data;
+    expect(searchRemData.reminders.some((r: any) => r.title.includes('站会'))).toBe(true);
   });
 });

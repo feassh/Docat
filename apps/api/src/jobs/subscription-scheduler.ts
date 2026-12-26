@@ -3,6 +3,7 @@ import {
   documents,
   notificationChannels,
   subscriptionChannels,
+  subscriptionPayments,
   subscriptions,
   users,
 } from '@docat/db';
@@ -302,6 +303,17 @@ export async function runScheduledSubscriptions(
 
     if ((rollRes.meta?.changes ?? 0) === 1) {
       autoRenewed++;
+      await db.insert(subscriptionPayments).values({
+        id: generateId(),
+        subscriptionId: row.id,
+        workspaceId: row.workspaceId,
+        userId: row.userId,
+        amountCents: row.priceCents,
+        currency: row.currency,
+        paidAt: row.nextBillingAt,
+        note: '自动续费账单',
+        createdAt: nowMs,
+      });
     }
   }
 

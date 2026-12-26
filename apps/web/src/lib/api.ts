@@ -10,15 +10,20 @@ import type {
   DeliveryLogItem,
   DocumentDetail,
   DocumentRevisionItem,
+  DocumentTodoItem,
   DocumentTreeNode,
+  GlobalDeliveryLogItem,
   ImportResult,
   InviteCodeItem,
+  PublishedDocumentSummary,
   PublishInfo,
   ReminderItem,
   SessionItem,
   SubscriptionAnalytics,
   SubscriptionDeliveryLogItem,
   SubscriptionItem,
+  SubscriptionMonthlySpend,
+  SubscriptionPaymentItem,
   TagSummary,
   UserProfile,
 } from '@docat/shared';
@@ -100,6 +105,7 @@ export const api = {
     timezone?: string;
     quietHours?: { enabled: boolean; start: string; end: string; behavior: 'defer' | 'mute' } | null;
     autoRevisionEnabled?: boolean;
+    fxRates?: Record<string, number> | null;
     workspaceName?: string;
     workspaceIcon?: string | null;
   }) => request<UserProfile>('/api/v1/auth/me', { method: 'PATCH', body: JSON.stringify(body) }),
@@ -187,6 +193,19 @@ export const api = {
 
   // Documents
   getTree: () => request<{ items: DocumentTreeNode[] }>('/api/v1/documents/tree'),
+  getPublishedDocuments: () =>
+    request<{ items: PublishedDocumentSummary[] }>('/api/v1/documents/published'),
+  getDocumentTodos: (status: 'all' | 'open' | 'done' = 'all') =>
+    request<{ items: DocumentTodoItem[]; openCount: number; doneCount: number }>(
+      `/api/v1/documents/todos?status=${status}`,
+    ),
+  toggleDocumentTodo: (docId: string, body: { lineIndex: number; checked: boolean }) =>
+    request<{ toggled: boolean; docId: string; lineIndex: number; checked: boolean; version: number }>(
+      `/api/v1/documents/${docId}/toggle-todo`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  duplicateDocument: (id: string) =>
+    request<DocumentDetail>(`/api/v1/documents/${id}/duplicate`, { method: 'POST' }),
   getTags: () => request<{ items: TagSummary[] }>('/api/v1/documents/tags'),
   getBacklinks: (id: string) =>
     request<{ backlinks: BacklinkItem[]; outgoingLinks: BacklinkItem[] }>(
@@ -258,9 +277,11 @@ export const api = {
     body: {
       title?: string;
       icon?: string | null;
+      coverAssetId?: string | null;
       contentMd?: string;
       tags?: string[];
       isFavorite?: boolean;
+      isArchived?: boolean;
       version: number;
       forceOverwrite?: boolean;
     },
@@ -308,6 +329,24 @@ export const api = {
         tags: string[];
         updatedAt: number;
       }>;
+      reminders?: Array<{
+        id: string;
+        title: string;
+        description: string | null;
+        status: string;
+        nextTriggerAt: number | null;
+        documentId: string | null;
+      }>;
+      subscriptions?: Array<{
+        id: string;
+        name: string;
+        icon: string | null;
+        price: number;
+        currency: string;
+        category: string;
+        status: string;
+        nextBillingAt: number;
+      }>;
     }>(`/api/v1/search?${sp.toString()}`);
   },
 
@@ -349,6 +388,7 @@ export const api = {
       clearPassword?: boolean;
       seoTitle?: string | null;
       seoDescription?: string | null;
+      ogImageAssetId?: string | null;
       expiresAt?: number | null;
     },
   ) =>
@@ -361,6 +401,24 @@ export const api = {
 
   // Notification Channels
   getChannels: () => request<{ items: ChannelSummary[] }>('/api/v1/channels'),
+  getWebPushVapidKey: () =>
+    request<{ configured: boolean; publicKey: string | null; subject: string }>(
+      '/api/v1/channels/web-push/vapid-key',
+    ),
+  getGlobalDeliveries: (params?: { status?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.status && params.status !== 'all') sp.set('status', params.status);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return request<{ items: GlobalDeliveryLogItem[] }>(
+      `/api/v1/channels/deliveries${qs ? `?${qs}` : ''}`,
+    );
+  },
+  retryDelivery: (source: 'reminder' | 'subscription', id: string) =>
+    request<{ retried: boolean; deliveryId: string }>(
+      `/api/v1/channels/deliveries/${source}/${id}/retry`,
+      { method: 'POST' },
+    ),
   createChannel: (body: {
     type: ChannelType;
     name: string;
@@ -428,8 +486,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
-  completeReminder: (id: string) =>
-    request<ReminderItem>(`/api/v1/reminders/${id}/complete`, { method: 'POST' }),
+  completeReminder: (id: string, mode?: 'occurrence' | 'series') =>
+    request<ReminderItem>(`/api/v1/reminders/${id}/complete`, {
+      method: 'POST',
+      body: JSON.stringify(mode ? { mode } : {}),
+    }),
   snoozeReminder: (id: string, body: { minutes?: number; until?: number }) =>
     request<ReminderItem>(`/api/v1/reminders/${id}/snooze`, {
       method: 'POST',
@@ -519,6 +580,29 @@ export const api = {
     ),
   getSubscriptionDeliveries: (id: string) =>
     request<{ items: SubscriptionDeliveryLogItem[] }>(`/api/v1/subscriptions/${id}/deliveries`),
+  getSubscriptionPayments: (params?: { currency?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.currency) sp.set('currency', params.currency);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return request<{
+      displayCurrency: string;
+      items: SubscriptionPaymentItem[];
+      monthlyTrend: SubscriptionMonthlySpend[];
+    }>(`/api/v1/subscriptions/payments${qs ? `?${qs}` : ''}`);
+  },
+  syncSubscriptionFxRates: () =>
+    request<{ rates: Record<string, number>; syncedAt: number }>(
+      '/api/v1/subscriptions/fx-rates/sync',
+      { method: 'POST' },
+    ),
+  exportSubscriptionsUrl: (format: 'json' | 'csv' = 'json') =>
+    `${API_BASE}/api/v1/subscriptions/export?format=${format}`,
+  importSubscriptions: (items: Array<Record<string, unknown>>) =>
+    request<{ imported: number; importedCount: number }>('/api/v1/subscriptions/import', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
   deleteSubscription: (id: string) =>
     request<{ deleted: boolean }>(`/api/v1/subscriptions/${id}`, { method: 'DELETE' }),
 };

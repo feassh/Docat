@@ -26,6 +26,7 @@ import {
   type BacklinkItem,
   type DocumentDetail,
   type DocumentRevisionItem,
+  type DocumentTodoItem,
   type DocumentTreeNode,
   type ImportResult,
   type TagSummary,
@@ -33,6 +34,7 @@ import {
 } from '@docat/shared';
 import { and, asc, desc, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
+import { z } from 'zod';
 import type { AppEnv, Env } from '../env.js';
 import {
   TRASH_RETENTION_DAYS,
@@ -43,11 +45,19 @@ import { AppError, ok, parseJsonBody } from '../lib/response.js';
 import { getAuth, requireAuth } from '../middleware/auth.js';
 import { uploadAssetBytes } from './assets.js';
 import {
+  findAncestorSubtreePublish,
   formatPublishInfo,
+  listPublishedDocuments,
   loadDocumentContentMd,
+  syncAncestorSubtreePublishes,
   syncPublishedSnapshot,
   unpublishDocumentByDocId,
 } from './publish.js';
+
+const toggleTodoSchema = z.object({
+  lineIndex: z.number().int().min(0),
+  checked: z.boolean(),
+});
 
 const D1_CONTENT_BYTE_LIMIT = 256 * 1024; // 256 KB threshold -> offload larger docs to R2
 const AUTO_REVISION_WINDOW_MS = 10 * 60 * 1000; // 10 minutes between auto snapshots
@@ -294,6 +304,7 @@ documentRoutes.get('/tree', async (c) => {
       sortOrder: documents.sortOrder,
       tagsJson: documents.tagsJson,
       isFavorite: documents.isFavorite,
+      isArchived: documents.isArchived,
       updatedAt: documents.updatedAt,
       publishId: publishedDocuments.id,
       publishSlug: publishedDocuments.slug,
@@ -311,12 +322,79 @@ documentRoutes.get('/tree', async (c) => {
     sortOrder: r.sortOrder,
     tags: JSON.parse(r.tagsJson || '[]') as string[],
     isFavorite: Boolean(r.isFavorite),
+    isArchived: Boolean(r.isArchived),
     isPublished: Boolean(r.publishId),
     publishSlug: r.publishSlug ?? null,
     updatedAt: r.updatedAt,
   }));
 
   return ok(c, { items: nodes });
+});
+
+// 1b. Centralized Published Documents list
+documentRoutes.get('/published', async (c) => {
+  const { workspaceId } = getAuth(c);
+  const db = createDb(c.env.DB);
+  const items = await listPublishedDocuments(db, workspaceId, c.env.PUBLIC_BASE_URL);
+  return ok(c, { items });
+});
+
+// 1c. Workspace-wide Markdown TODO task checklist aggregator
+documentRoutes.get('/todos', async (c) => {
+  const { workspaceId } = getAuth(c);
+  const statusFilter = c.req.query('status') ?? 'all'; // all | open | done
+  const db = createDb(c.env.DB);
+
+  const docs = await db
+    .select()
+    .from(documents)
+    .where(
+      and(
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+        eq(documents.isArchived, 0),
+      ),
+    )
+    .orderBy(desc(documents.updatedAt));
+
+  const items: DocumentTodoItem[] = [];
+  let openCount = 0;
+  let doneCount = 0;
+
+  for (const doc of docs) {
+    const md = await loadDocumentContentMd(c.env, doc);
+    if (!md || (!md.includes('[ ]') && !md.includes('[x]') && !md.includes('[X]'))) continue;
+
+    const lines = md.split(/\r?\n/);
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = /^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/.exec(line);
+      if (!m) continue;
+      const checked = m[1]!.toLowerCase() === 'x';
+      if (checked) doneCount++;
+      else openCount++;
+
+      if (statusFilter === 'open' && checked) continue;
+      if (statusFilter === 'done' && !checked) continue;
+
+      items.push({
+        docId: doc.id,
+        docTitle: doc.title,
+        docIcon: doc.icon,
+        lineIndex: i,
+        text: m[2]!.trim(),
+        checked,
+      });
+    }
+  }
+
+  return ok(c, { items, openCount, doneCount });
 });
 
 // 2. Aggregated workspace tags
@@ -1121,6 +1199,17 @@ documentRoutes.post('/', async (c) => {
     syncDocumentLinks(db, workspaceId, docId, compiled.wikiLinks),
   ]);
 
+  if (parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [parentId]);
+  }
+
+  const ancestorPublish = await findAncestorSubtreePublish(
+    db,
+    workspaceId,
+    { id: docId, parentId, updatedAt: now },
+    c.env.PUBLIC_BASE_URL,
+  );
+
   const detail: DocumentDetail = {
     id: docId,
     workspaceId,
@@ -1139,6 +1228,7 @@ documentRoutes.post('/', async (c) => {
     createdAt: now,
     updatedAt: now,
     publish: null,
+    ancestorPublish,
   };
 
   return ok(c, detail, 201);
@@ -1162,9 +1252,12 @@ documentRoutes.get('/:id', async (c) => {
   }
 
   const contentMd = await loadDocumentContentMd(c.env, doc);
-  const pub = await db.query.publishedDocuments.findFirst({
-    where: eq(publishedDocuments.documentId, doc.id),
-  });
+  const [pub, ancestorPublish] = await Promise.all([
+    db.query.publishedDocuments.findFirst({
+      where: eq(publishedDocuments.documentId, doc.id),
+    }),
+    findAncestorSubtreePublish(db, workspaceId, doc, c.env.PUBLIC_BASE_URL),
+  ]);
 
   const detail: DocumentDetail = {
     id: doc.id,
@@ -1184,9 +1277,224 @@ documentRoutes.get('/:id', async (c) => {
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
     publish: pub ? formatPublishInfo(pub, doc.version, c.env.PUBLIC_BASE_URL) : null,
+    ancestorPublish,
   };
 
   return ok(c, detail);
+});
+
+// 6b. Duplicate document (clones right after original under same parent)
+documentRoutes.post('/:id/duplicate', async (c) => {
+  const { userId, workspaceId } = getAuth(c);
+  const docId = c.req.param('id');
+  const db = createDb(c.env.DB);
+  const now = Date.now();
+
+  const source = await db.query.documents.findFirst({
+    where: and(
+      eq(documents.id, docId),
+      eq(documents.workspaceId, workspaceId),
+      isNull(documents.deletedAt),
+    ),
+  });
+  if (!source) {
+    throw new AppError(404, ErrorCodes.NOT_FOUND, '原文档不存在');
+  }
+
+  const siblings = await db
+    .select({ id: documents.id, sortOrder: documents.sortOrder })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.workspaceId, workspaceId),
+        isNull(documents.deletedAt),
+        source.parentId ? eq(documents.parentId, source.parentId) : isNull(documents.parentId),
+      ),
+    )
+    .orderBy(asc(documents.sortOrder));
+
+  const idx = siblings.findIndex((s) => s.id === source.id);
+  const nextKey = idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1]!.sortOrder : null;
+  const sortOrder = generateKeyBetween(source.sortOrder, nextKey);
+
+  const newId = generateId();
+  const newTitle = `${source.title} (副本)`.slice(0, 200);
+  const contentMd = await loadDocumentContentMd(c.env, source);
+  const compiled = compileMarkdown(contentMd);
+  const byteSize = new TextEncoder().encode(contentMd).byteLength;
+
+  let contentStorage: 'd1' | 'r2' = 'd1';
+  let storedMd: string | null = contentMd;
+  let contentR2Key: string | null = null;
+  if (byteSize > D1_CONTENT_BYTE_LIMIT) {
+    contentStorage = 'r2';
+    storedMd = null;
+    contentR2Key = `docs/${workspaceId}/${newId}/latest.md`;
+    await c.env.BUCKET.put(contentR2Key, contentMd, {
+      httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
+    });
+  }
+
+  const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+  await db.insert(documents).values({
+    id: newId,
+    workspaceId,
+    parentId: source.parentId,
+    title: newTitle,
+    icon: source.icon,
+    coverAssetId: source.coverAssetId,
+    sortOrder,
+    contentStorage,
+    contentMd: storedMd,
+    contentR2Key,
+    excerpt: compiled.excerpt,
+    tagsJson: source.tagsJson,
+    isFavorite: 0,
+    isArchived: 0,
+    version: 1,
+    syncSeq,
+    createdBy: userId,
+    updatedBy: userId,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await Promise.all([
+    upsertDocumentFts(c.env.DB, {
+      documentId: newId,
+      workspaceId,
+      title: newTitle,
+      plainText: compiled.plainText,
+    }),
+    syncDocumentLinks(db, workspaceId, newId, compiled.wikiLinks),
+  ]);
+
+  if (source.parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [source.parentId]);
+  }
+
+  const ancestorPublish = await findAncestorSubtreePublish(
+    db,
+    workspaceId,
+    { id: newId, parentId: source.parentId, updatedAt: now },
+    c.env.PUBLIC_BASE_URL,
+  );
+
+  const detail: DocumentDetail = {
+    id: newId,
+    workspaceId,
+    parentId: source.parentId,
+    title: newTitle,
+    icon: source.icon,
+    coverAssetId: source.coverAssetId,
+    sortOrder,
+    contentMd,
+    excerpt: compiled.excerpt,
+    tags: JSON.parse(source.tagsJson || '[]') as string[],
+    isFavorite: false,
+    isArchived: false,
+    version: 1,
+    syncSeq,
+    createdAt: now,
+    updatedAt: now,
+    publish: null,
+    ancestorPublish,
+  };
+
+  return ok(c, detail, 201);
+});
+
+// 6c. Toggle a specific Markdown task-list checkbox line inside a document
+documentRoutes.post('/:id/toggle-todo', async (c) => {
+  const { userId, workspaceId } = getAuth(c);
+  const docId = c.req.param('id');
+  const input = await parseJsonBody(c, toggleTodoSchema);
+  const db = createDb(c.env.DB);
+  const now = Date.now();
+
+  const existing = await db.query.documents.findFirst({
+    where: and(
+      eq(documents.id, docId),
+      eq(documents.workspaceId, workspaceId),
+      isNull(documents.deletedAt),
+    ),
+  });
+  if (!existing) {
+    throw new AppError(404, ErrorCodes.NOT_FOUND, '文档不存在');
+  }
+
+  const rawMd = await loadDocumentContentMd(c.env, existing);
+  const eol = rawMd.includes('\r\n') ? '\r\n' : '\n';
+  const lines = rawMd.split(/\r?\n/);
+  const targetLine = lines[input.lineIndex];
+  if (targetLine === undefined) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, '待办行号超出文档范围');
+  }
+  const match = /^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/.exec(targetLine);
+  if (!match) {
+    throw new AppError(400, ErrorCodes.BAD_REQUEST, '目标行不是有效的待办事项');
+  }
+
+  lines[input.lineIndex] = `${match[1]}${input.checked ? 'x' : ' '}${match[3]}`;
+  const updatedMd = lines.join(eol);
+  const compiled = compileMarkdown(updatedMd);
+  const byteSize = new TextEncoder().encode(updatedMd).byteLength;
+
+  let contentStorage: 'd1' | 'r2' = 'd1';
+  let storedMd: string | null = updatedMd;
+  let contentR2Key: string | null = null;
+  if (byteSize > D1_CONTENT_BYTE_LIMIT) {
+    contentStorage = 'r2';
+    storedMd = null;
+    contentR2Key = `docs/${workspaceId}/${docId}/latest.md`;
+    await c.env.BUCKET.put(contentR2Key, updatedMd, {
+      httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
+    });
+  }
+
+  const syncSeq = await nextSyncSeq(c.env.DB, workspaceId);
+  const nextVersion = existing.version + 1;
+
+  await db
+    .update(documents)
+    .set({
+      contentStorage,
+      contentMd: storedMd,
+      contentR2Key,
+      excerpt: compiled.excerpt,
+      version: nextVersion,
+      syncSeq,
+      updatedBy: userId,
+      updatedAt: now,
+    })
+    .where(eq(documents.id, docId));
+
+  await upsertDocumentFts(c.env.DB, {
+    documentId: docId,
+    workspaceId,
+    title: existing.title,
+    plainText: compiled.plainText,
+  });
+
+  const updated = (await db.query.documents.findFirst({ where: eq(documents.id, docId) }))!;
+  const pub = await db.query.publishedDocuments.findFirst({
+    where: eq(publishedDocuments.documentId, docId),
+  });
+  if (pub && pub.autoPublish) {
+    await syncPublishedSnapshot(c.env, updated, pub);
+  }
+  if (updated.parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [updated.parentId]);
+  }
+
+  return ok(c, {
+    toggled: true,
+    docId,
+    lineIndex: input.lineIndex,
+    checked: input.checked,
+    version: nextVersion,
+    updatedAt: now,
+  });
 });
 
 // 7. Bidirectional links (backlinks & outgoing links)
@@ -1477,6 +1785,15 @@ documentRoutes.post('/:id/revisions/:revId/restore', async (c) => {
     pub = synced.record;
     pageCount = synced.pageCount;
   }
+  if (updated.parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [updated.parentId]);
+  }
+  const ancestorPublish = await findAncestorSubtreePublish(
+    db,
+    workspaceId,
+    updated,
+    c.env.PUBLIC_BASE_URL,
+  );
 
   const detail: DocumentDetail = {
     id: updated.id,
@@ -1496,6 +1813,7 @@ documentRoutes.post('/:id/revisions/:revId/restore', async (c) => {
     createdAt: updated.createdAt,
     updatedAt: updated.updatedAt,
     publish: pub ? formatPublishInfo(pub, updated.version, c.env.PUBLIC_BASE_URL, pageCount) : null,
+    ancestorPublish,
   };
 
   return ok(c, detail);
@@ -1672,6 +1990,15 @@ documentRoutes.patch('/:id', async (c) => {
     pub = synced.record;
     pageCount = synced.pageCount;
   }
+  if (updated.parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [updated.parentId]);
+  }
+  const ancestorPublish = await findAncestorSubtreePublish(
+    db,
+    workspaceId,
+    updated,
+    c.env.PUBLIC_BASE_URL,
+  );
 
   const detail: DocumentDetail = {
     id: updated.id,
@@ -1691,6 +2018,7 @@ documentRoutes.patch('/:id', async (c) => {
     createdAt: updated.createdAt,
     updatedAt: updated.updatedAt,
     publish: pub ? formatPublishInfo(pub, updated.version, c.env.PUBLIC_BASE_URL, pageCount) : null,
+    ancestorPublish,
   };
 
   return ok(c, detail);
@@ -1779,6 +2107,8 @@ documentRoutes.post('/:id/move', async (c) => {
     })
     .where(eq(documents.id, docId));
 
+  await syncAncestorSubtreePublishes(c.env, workspaceId, [target.parentId, newParentId]);
+
   return ok(c, {
     id: docId,
     parentId: newParentId,
@@ -1852,6 +2182,10 @@ documentRoutes.delete('/:id', async (c) => {
       })
       .where(eq(documents.id, item.id));
     await deleteDocumentFts(c.env.DB, item.id);
+  }
+
+  if (existing.parentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [existing.parentId]);
   }
 
   return ok(c, { deleted: true, permanent: false, affectedCount: toSoftDelete.length });
@@ -1947,6 +2281,10 @@ documentRoutes.post('/:id/restore', async (c) => {
     if (entry.wikiLinks.length > 0) {
       await syncDocumentLinks(db, workspaceId, entry.doc.id, entry.wikiLinks);
     }
+  }
+
+  if (restoredParentId) {
+    await syncAncestorSubtreePublishes(c.env, workspaceId, [restoredParentId]);
   }
 
   return ok(c, { restored: true, id: docId, restoredCount: toRestore.length });

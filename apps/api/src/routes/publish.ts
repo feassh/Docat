@@ -6,6 +6,7 @@ import {
   publishedAssets,
   publishedDocuments,
   users,
+  type DocatDb,
 } from '@docat/db';
 import { compileMarkdown } from '@docat/markdown';
 import {
@@ -13,9 +14,11 @@ import {
   generateId,
   publishDocumentSchema,
   randomToken,
+  type AncestorPublishInfo,
   type PublishInfo,
+  type PublishedDocumentSummary,
 } from '@docat/shared';
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AppEnv, Env } from '../env.js';
 import { hashPassword } from '../lib/crypto.js';
@@ -43,6 +46,13 @@ export interface PublicSubPage {
   updatedAt: number;
 }
 
+export interface PublicSearchEntry {
+  childSlug: string | null;
+  title: string;
+  icon: string | null;
+  excerpt: string;
+}
+
 export interface PublicKvPayload {
   publishId: string;
   documentId: string;
@@ -56,10 +66,13 @@ export interface PublicKvPayload {
   passwordHash: string | null;
   seoTitle: string | null;
   seoDescription: string | null;
+  ogImageAssetId: string | null;
+  coverUrl: string | null;
   html: string;
   toc: Array<{ id: string; text: string; level: number }>;
   navTree: PublicNavNode[];
   childPages: Record<string, PublicSubPage>;
+  searchIndex: PublicSearchEntry[];
   readingTimeMinutes: number;
   publishedVersion: number;
   expiresAt: number | null;
@@ -119,8 +132,10 @@ export function formatPublishInfo(
     hasPassword: Boolean(row.passwordHash),
     seoTitle: row.seoTitle,
     seoDescription: row.seoDescription,
+    ogImageAssetId: row.ogImageAssetId ?? null,
     publishedVersion: row.publishedVersion,
     hasUnpublishedChanges: docVersion > row.publishedVersion,
+    viewCount: row.viewCount ?? 0,
     expiresAt: row.expiresAt,
     publishedAt: row.publishedAt,
     updatedAt: row.updatedAt,
@@ -156,7 +171,11 @@ export async function syncPublishedSnapshot(
     assetUrlPrefix: `/p-assets/${existing.id}`,
   });
 
+  const effectiveOgAssetId = existing.ogImageAssetId ?? doc.coverAssetId ?? null;
   const allAssetIds = new Set<string>(rootCompiled.assetIds);
+  if (effectiveOgAssetId) {
+    allAssetIds.add(effectiveOgAssetId);
+  }
   const navTree: PublicNavNode[] = [
     {
       documentId: doc.id,
@@ -168,6 +187,14 @@ export async function syncPublishedSnapshot(
     },
   ];
   const childPages: Record<string, PublicSubPage> = {};
+  const searchIndex: PublicSearchEntry[] = [
+    {
+      childSlug: null,
+      title: doc.title,
+      icon: doc.icon,
+      excerpt: rootCompiled.excerpt.slice(0, 240),
+    },
+  ];
 
   if (existing.includeChildren) {
     const workspaceDocs = await db
@@ -222,6 +249,13 @@ export async function syncPublishedSnapshot(
           updatedAt: child.updatedAt,
         };
 
+        searchIndex.push({
+          childSlug: cSlug,
+          title: child.title,
+          icon: child.icon,
+          excerpt: childCompiled.excerpt.slice(0, 240),
+        });
+
         await walk(child.id, depth + 1);
       }
     };
@@ -232,6 +266,7 @@ export async function syncPublishedSnapshot(
   // Whitelist all referenced assets belonging to this workspace
   await db.delete(publishedAssets).where(eq(publishedAssets.publishId, existing.id));
   const assetList = Array.from(allAssetIds);
+  const validAssetIdSet = new Set<string>();
   if (assetList.length > 0) {
     const validAssets = await db
       .select({ id: assets.id })
@@ -243,6 +278,7 @@ export async function syncPublishedSnapshot(
           inArray(assets.id, assetList),
         ),
       );
+    for (const a of validAssets) validAssetIdSet.add(a.id);
     if (validAssets.length > 0) {
       await db.insert(publishedAssets).values(
         validAssets.map((a) => ({
@@ -252,6 +288,10 @@ export async function syncPublishedSnapshot(
       );
     }
   }
+  const coverUrl =
+    effectiveOgAssetId && validAssetIdSet.has(effectiveOgAssetId)
+      ? `/p-assets/${existing.id}/${effectiveOgAssetId}`
+      : null;
 
   // Record a publish revision snapshot in R2 for auditability & rollback
   if (actorUserId) {
@@ -310,10 +350,13 @@ export async function syncPublishedSnapshot(
     passwordHash: updated.passwordHash,
     seoTitle: updated.seoTitle,
     seoDescription: updated.seoDescription,
+    ogImageAssetId: effectiveOgAssetId && validAssetIdSet.has(effectiveOgAssetId) ? effectiveOgAssetId : null,
+    coverUrl,
     html: updated.snapshotHtml ?? '',
     toc: rootCompiled.toc,
     navTree,
     childPages,
+    searchIndex,
     readingTimeMinutes: updated.readingTimeMinutes,
     publishedVersion: updated.publishedVersion,
     expiresAt: updated.expiresAt,
@@ -345,6 +388,210 @@ export async function unpublishDocumentByDocId(env: Env, documentId: string): Pr
   if (existing.snapshotR2Key) {
     await env.BUCKET.delete(existing.snapshotR2Key);
   }
+}
+
+/**
+ * Checks whether a document sits beneath an ancestor published with `includeChildren = 1`.
+ */
+export async function findAncestorSubtreePublish(
+  db: DocatDb,
+  workspaceId: string,
+  doc: { id: string; parentId: string | null; updatedAt: number },
+  publicBaseUrl: string,
+): Promise<AncestorPublishInfo | null> {
+  if (!doc.parentId) return null;
+
+  const ancestorIds: string[] = [];
+  const docMeta = new Map<string, { id: string; parentId: string | null; title: string }>();
+  const allDocs = await db
+    .select({ id: documents.id, parentId: documents.parentId, title: documents.title })
+    .from(documents)
+    .where(and(eq(documents.workspaceId, workspaceId), isNull(documents.deletedAt)));
+  for (const d of allDocs) docMeta.set(d.id, d);
+
+  let cursor: string | null | undefined = doc.parentId;
+  const seen = new Set<string>([doc.id]);
+  while (cursor && !seen.has(cursor) && ancestorIds.length < 16) {
+    seen.add(cursor);
+    const node = docMeta.get(cursor);
+    if (!node) break;
+    ancestorIds.push(node.id);
+    cursor = node.parentId;
+  }
+
+  if (ancestorIds.length === 0) return null;
+
+  const pubs = await db
+    .select()
+    .from(publishedDocuments)
+    .where(
+      and(
+        eq(publishedDocuments.workspaceId, workspaceId),
+        eq(publishedDocuments.includeChildren, 1),
+        inArray(publishedDocuments.documentId, ancestorIds),
+      ),
+    );
+  if (pubs.length === 0) return null;
+
+  const pubByDocId = new Map(pubs.map((p) => [p.documentId, p]));
+  const base = publicBaseUrl.replace(/\/$/, '');
+  for (const ancId of ancestorIds) {
+    const pub = pubByDocId.get(ancId);
+    if (pub) {
+      const anc = docMeta.get(ancId)!;
+      return {
+        rootDocId: anc.id,
+        rootTitle: anc.title,
+        slug: pub.slug,
+        publicUrl: `${base}/p/${pub.slug}`,
+        isStale: doc.updatedAt > pub.updatedAt,
+        autoPublish: Boolean(pub.autoPublish),
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Re-publishes any ancestor document that has `includeChildren = 1` AND `autoPublish = 1`.
+ */
+export async function syncAncestorSubtreePublishes(
+  env: Env,
+  workspaceId: string,
+  startParentIds: Array<string | null | undefined>,
+): Promise<number> {
+  const roots = Array.from(new Set(startParentIds.filter((id): id is string => Boolean(id))));
+  if (roots.length === 0) return 0;
+
+  const db = createDb(env.DB);
+  const allDocs = await db
+    .select({ id: documents.id, parentId: documents.parentId })
+    .from(documents)
+    .where(and(eq(documents.workspaceId, workspaceId), isNull(documents.deletedAt)));
+  const parentMap = new Map(allDocs.map((d) => [d.id, d.parentId]));
+
+  const ancestorIds = new Set<string>();
+  for (const start of roots) {
+    let cursor: string | null | undefined = start;
+    let steps = 0;
+    while (cursor && !ancestorIds.has(cursor) && steps < 16) {
+      ancestorIds.add(cursor);
+      cursor = parentMap.get(cursor);
+      steps++;
+    }
+  }
+
+  if (ancestorIds.size === 0) return 0;
+
+  const autoPubs = await db
+    .select()
+    .from(publishedDocuments)
+    .where(
+      and(
+        eq(publishedDocuments.workspaceId, workspaceId),
+        eq(publishedDocuments.includeChildren, 1),
+        eq(publishedDocuments.autoPublish, 1),
+        inArray(publishedDocuments.documentId, Array.from(ancestorIds)),
+      ),
+    );
+
+  let synced = 0;
+  for (const pub of autoPubs) {
+    const ancDoc = await db.query.documents.findFirst({
+      where: and(eq(documents.id, pub.documentId), isNull(documents.deletedAt)),
+    });
+    if (!ancDoc) continue;
+    await syncPublishedSnapshot(env, ancDoc, pub);
+    synced++;
+  }
+  return synced;
+}
+
+/**
+ * Lists all published documents in a workspace with stale/expired status and PV counts.
+ */
+export async function listPublishedDocuments(
+  db: DocatDb,
+  workspaceId: string,
+  publicBaseUrl: string,
+): Promise<PublishedDocumentSummary[]> {
+  const now = Date.now();
+  const base = publicBaseUrl.replace(/\/$/, '');
+
+  const [pubs, wsDocs] = await Promise.all([
+    db
+      .select()
+      .from(publishedDocuments)
+      .where(eq(publishedDocuments.workspaceId, workspaceId))
+      .orderBy(desc(publishedDocuments.updatedAt)),
+    db
+      .select({
+        id: documents.id,
+        parentId: documents.parentId,
+        title: documents.title,
+        icon: documents.icon,
+        version: documents.version,
+        updatedAt: documents.updatedAt,
+      })
+      .from(documents)
+      .where(and(eq(documents.workspaceId, workspaceId), isNull(documents.deletedAt))),
+  ]);
+
+  const docById = new Map(wsDocs.map((d) => [d.id, d]));
+  const childrenByParent = new Map<string, Array<(typeof wsDocs)[number]>>();
+  for (const d of wsDocs) {
+    if (!d.parentId) continue;
+    const arr = childrenByParent.get(d.parentId) ?? [];
+    arr.push(d);
+    childrenByParent.set(d.parentId, arr);
+  }
+
+  const maxDescendantUpdatedAt = (rootId: string): number => {
+    let maxTs = 0;
+    const queue = [...(childrenByParent.get(rootId) ?? [])];
+    const visited = new Set<string>([rootId]);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      if (cur.updatedAt > maxTs) maxTs = cur.updatedAt;
+      for (const ch of childrenByParent.get(cur.id) ?? []) {
+        if (!visited.has(ch.id)) queue.push(ch);
+      }
+    }
+    return maxTs;
+  };
+
+  const items: PublishedDocumentSummary[] = [];
+  for (const pub of pubs) {
+    const doc = docById.get(pub.documentId);
+    if (!doc) continue;
+    const isExpired = Boolean(pub.expiresAt && pub.expiresAt < now);
+    let hasUnpublishedChanges = doc.version > pub.publishedVersion;
+    if (!hasUnpublishedChanges && pub.includeChildren) {
+      hasUnpublishedChanges = maxDescendantUpdatedAt(doc.id) > pub.updatedAt;
+    }
+    items.push({
+      id: pub.id,
+      documentId: pub.documentId,
+      title: doc.title,
+      icon: doc.icon,
+      slug: pub.slug,
+      publicUrl: `${base}/p/${pub.slug}`,
+      visibility: pub.visibility === 'public' ? 'public' : 'unlisted',
+      includeChildren: Boolean(pub.includeChildren),
+      autoPublish: Boolean(pub.autoPublish),
+      hasPassword: Boolean(pub.passwordHash),
+      expiresAt: pub.expiresAt,
+      isExpired,
+      hasUnpublishedChanges,
+      viewCount: pub.viewCount ?? 0,
+      lastViewedAt: pub.lastViewedAt ?? null,
+      publishedAt: pub.publishedAt,
+      updatedAt: pub.updatedAt,
+    });
+  }
+  return items;
 }
 
 export const publishRoutes = new Hono<AppEnv>();
@@ -421,6 +668,20 @@ publishRoutes.post('/:id/publish', async (c) => {
     passwordHash = await hashPassword(input.password);
   }
 
+  if (input.ogImageAssetId) {
+    const asset = await db.query.assets.findFirst({
+      where: and(
+        eq(assets.id, input.ogImageAssetId),
+        eq(assets.workspaceId, workspaceId),
+        isNull(assets.deletedAt),
+      ),
+      columns: { id: true },
+    });
+    if (!asset) {
+      throw new AppError(404, ErrorCodes.NOT_FOUND, '指定的封面/OG 图片资源不存在');
+    }
+  }
+
   let targetRecord: typeof publishedDocuments.$inferSelect;
   if (!existing) {
     const publishId = generateId();
@@ -435,6 +696,7 @@ publishRoutes.post('/:id/publish', async (c) => {
       passwordHash,
       seoTitle: input.seoTitle ?? null,
       seoDescription: input.seoDescription ?? null,
+      ogImageAssetId: input.ogImageAssetId ?? null,
       publishedVersion: doc.version,
       expiresAt: input.expiresAt ?? null,
       publishedAt: now,
@@ -456,6 +718,8 @@ publishRoutes.post('/:id/publish', async (c) => {
         seoTitle: input.seoTitle !== undefined ? input.seoTitle : existing.seoTitle,
         seoDescription:
           input.seoDescription !== undefined ? input.seoDescription : existing.seoDescription,
+        ogImageAssetId:
+          input.ogImageAssetId !== undefined ? input.ogImageAssetId : existing.ogImageAssetId,
         expiresAt: input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt,
         updatedAt: now,
       })

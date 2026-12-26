@@ -56,4 +56,64 @@ describe('@docat/public-site', () => {
     expect(gateWithTurnstile).toContain('cf-turnstile');
     expect(gateWithTurnstile).toContain('0x4AAAAAAA_sitekey');
   });
+
+  it('renders P1 reader enhancements: syntax CSS, copy button script, og:image cover, and subtree search box', () => {
+    const html = renderPublicPageHtml(
+      {
+        publishId: 'pub-2',
+        documentId: 'doc-root',
+        slug: 'docs-hub',
+        title: '知识库首页',
+        icon: '📚',
+        authorName: 'Alice',
+        visibility: 'public',
+        includeChildren: true,
+        hasPassword: false,
+        passwordHash: null,
+        seoTitle: null,
+        seoDescription: '公开文档站',
+        ogImageAssetId: 'asset-cover-1',
+        coverUrl: '/p-assets/pub-2/asset-cover-1',
+        html: '<pre data-lang="ts"><code><span class="hl-kw">const</span> x = <span class="hl-num">1</span>;</code></pre>',
+        toc: [],
+        navTree: [
+          { documentId: 'doc-root', parentId: null, childSlug: null, title: '知识库首页', icon: '📚', depth: 0 },
+          { documentId: 'doc-c1', parentId: 'doc-root', childSlug: 'guide', title: '快速上手', icon: '🚀', depth: 1 },
+        ],
+        childPages: {
+          guide: {
+            documentId: 'doc-c1',
+            childSlug: 'guide',
+            title: '快速上手',
+            icon: '🚀',
+            html: '<p>安装步骤</p>',
+            toc: [],
+            readingTimeMinutes: 1,
+            seoDescription: '安装步骤',
+            updatedAt: Date.now(),
+          },
+        },
+        searchIndex: [
+          { childSlug: null, title: '知识库首页', icon: '📚', excerpt: '欢迎来到知识库' },
+          { childSlug: 'guide', title: '快速上手', icon: '🚀', excerpt: '安装步骤说明' },
+        ],
+        readingTimeMinutes: 1,
+        publishedVersion: 2,
+        expiresAt: null,
+        publishedAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      'Docat',
+      null,
+      'https://p.docat.app',
+    );
+
+    expect(html).toContain('property="og:image" content="https://p.docat.app/p-assets/pub-2/asset-cover-1"');
+    expect(html).toContain('class="doc-cover"');
+    expect(html).toContain('.hl-kw');
+    expect(html).toContain('copy-code-btn');
+    expect(html).toContain('id="treeSearchInput"');
+    expect(html).toContain('id="docatSearchIndex"');
+    expect(html).toContain('安装步骤说明');
+  });
 });
